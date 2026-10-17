@@ -1,0 +1,9 @@
+[package]
+name = "winwatch"
+version = "0.1.0"
+edition = "2024"
+description = "Records each window shown on the desktop and each new console, with the process, its parent chain and command line"
+
+[dependencies]
+
+[workspace]

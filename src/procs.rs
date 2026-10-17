@@ -1,0 +1,499 @@
+//! The process table winwatch keeps: every process seen, with its parent, creation time, image and command line read
+//! once when it is first seen, and exited ones kept for a while so a chain can still be read through them.
+//!
+//! Each poll lists process ids only (EnumProcesses, well under a millisecond) and reads just the new ones. A full
+//! toolhelp snapshot (tens of milliseconds) is taken at start and every FILL_S after, for the parent and image of the
+//! processes that could not be opened.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::ffi::*;
+use crate::record::{TICKS_PER_SEC, js, js_opt, redact};
+
+/// Exited processes are kept this long (FILETIME ticks) for parent chains.
+pub const KEEP_DEAD_TICKS: u64 = 15 * 60 * TICKS_PER_SEC;
+/// A chain is read at most this deep.
+pub const CHAIN_MAX: usize = 16;
+/// The console hosts: a new one is started for a console program that gets a console of its own, as its child.
+pub const CONSOLE_HOSTS: [&str; 2] = ["conhost.exe", "openconsole.exe"];
+/// The image name of a process that could not be opened and no snapshot has named yet.
+pub const UNKNOWN_IMAGE: &str = "?";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proc {
+    pub pid: u32,
+    /// 0 when unknown.
+    pub ppid: u32,
+    /// Creation FILETIME ticks; 0 when the process could not be opened.
+    pub start: u64,
+    /// The image file name, e.g. `tar.exe`, or UNKNOWN_IMAGE.
+    pub image: String,
+    pub path: Option<String>,
+    pub cmdline: Option<String>,
+    /// When winwatch first saw it.
+    pub seen: u64,
+    pub gone: Option<u64>,
+}
+
+impl Proc {
+    pub fn json(&self) -> String {
+        self.json_cut(None)
+    }
+
+    /// As json(), with the command line cut to `cut` characters when given.
+    pub fn json_cut(&self, cut: Option<usize>) -> String {
+        let cmdline = self.cmdline.as_deref().map(|c| match cut {
+            Some(n) if c.chars().count() > n => {
+                format!("{}...", c.chars().take(n).collect::<String>())
+            }
+            _ => c.to_string(),
+        });
+        format!(
+            "{{\"pid\":{},\"ppid\":{},\"start\":\"{}\",\"image\":{},\"path\":{},\"cmdline\":{},\"alive\":{}}}",
+            self.pid,
+            self.ppid,
+            self.start,
+            js(&self.image),
+            js_opt(self.path.as_deref()),
+            js_opt(cmdline.as_deref()),
+            self.gone.is_none()
+        )
+    }
+
+    pub fn is_console_host(&self) -> bool {
+        CONSOLE_HOSTS.contains(&self.image.to_ascii_lowercase().as_str())
+    }
+}
+
+/// What reading a process gives.
+#[derive(Default, Clone, Debug)]
+pub struct Info {
+    pub start: u64,
+    pub ppid: Option<u32>,
+    pub path: Option<String>,
+    pub cmdline: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Table {
+    pub alive: HashMap<u32, Proc>,
+    pub dead: VecDeque<Proc>,
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+impl Table {
+    /// Takes in the running pids. `read` reads a pid seen for the first time; `named` gives a snapshot's parent and
+    /// image for it, when one was taken. Returns the processes new in this list, in its order.
+    pub fn update(
+        &mut self,
+        pids: &[u32],
+        named: &HashMap<u32, (u32, String)>,
+        now: u64,
+        read: &mut dyn FnMut(u32) -> Info,
+    ) -> Vec<Proc> {
+        let mut present = HashSet::with_capacity(pids.len());
+        let mut fresh = Vec::new();
+        for &pid in pids {
+            present.insert(pid);
+            if let Some(p) = self.alive.get(&pid) {
+                // the same process unless a snapshot names it otherwise (a pid reused between two polls)
+                match named.get(&pid) {
+                    Some((ppid, image))
+                        if p.image != UNKNOWN_IMAGE && (p.ppid != *ppid || p.image != *image) => {}
+                    _ => continue,
+                }
+                let mut old = self.alive.remove(&pid).expect("present");
+                old.gone = Some(now);
+                self.dead.push_back(old);
+            }
+            let info = read(pid);
+            let (ppid, image) = match named.get(&pid) {
+                Some((ppid, image)) => (*ppid, image.clone()),
+                None => (
+                    info.ppid.unwrap_or(0),
+                    info.path
+                        .as_deref()
+                        .map_or_else(|| UNKNOWN_IMAGE.to_string(), file_name),
+                ),
+            };
+            let p = Proc {
+                pid,
+                ppid,
+                start: info.start,
+                image,
+                path: info.path,
+                cmdline: info.cmdline,
+                seen: now,
+                gone: None,
+            };
+            self.alive.insert(pid, p.clone());
+            fresh.push(p);
+        }
+        let gone: Vec<u32> = self
+            .alive
+            .keys()
+            .filter(|k| !present.contains(k))
+            .copied()
+            .collect();
+        for pid in gone {
+            let mut p = self.alive.remove(&pid).expect("listed");
+            p.gone = Some(now);
+            self.dead.push_back(p);
+        }
+        while self
+            .dead
+            .front()
+            .is_some_and(|p| p.gone.unwrap_or(now) + KEEP_DEAD_TICKS < now)
+        {
+            self.dead.pop_front();
+        }
+        fresh
+    }
+
+    /// Names the live processes still unknown from a snapshot's rows. Returns how many it named.
+    pub fn fill(&mut self, named: &HashMap<u32, (u32, String)>) -> usize {
+        let mut n = 0;
+        for p in self.alive.values_mut() {
+            if p.image == UNKNOWN_IMAGE
+                && let Some((ppid, image)) = named.get(&p.pid)
+            {
+                (p.ppid, p.image) = (*ppid, image.clone());
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The process `pid` that was running at `at` (creation ticks of its child, or 0 for "now"): the live one when
+    /// it started no later, else the newest exited one that did and had not exited before.
+    pub fn find(&self, pid: u32, at: u64) -> Option<&Proc> {
+        let fits =
+            |p: &Proc| at == 0 || p.start == 0 || (p.start <= at && p.gone.is_none_or(|g| g >= at));
+        if let Some(p) = self.alive.get(&pid).filter(|p| fits(p)) {
+            return Some(p);
+        }
+        self.dead.iter().rev().find(|p| p.pid == pid && fits(p))
+    }
+
+    /// The parents of `p`, nearest first, each one that was running when its child started. Stops at an unknown
+    /// parent (it is named by pid only), pid 0, a repeat, or CHAIN_MAX.
+    pub fn chain(&self, p: &Proc) -> Vec<String> {
+        self.chain_cut(p, None)
+    }
+
+    /// As chain(), each command line cut to `cut` characters when given.
+    pub fn chain_cut(&self, p: &Proc, cut: Option<usize>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([p.pid]);
+        let (mut ppid, mut at) = (p.ppid, p.start);
+        while ppid != 0 && out.len() < CHAIN_MAX && seen.insert(ppid) {
+            match self.find(ppid, at) {
+                Some(q) => {
+                    out.push(q.json_cut(cut));
+                    (ppid, at) = (q.ppid, q.start);
+                }
+                None => {
+                    out.push(format!("{{\"pid\":{ppid},\"unknown\":true}}"));
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The running process ids.
+pub fn pids() -> Vec<u32> {
+    let mut buf = vec![0u32; 4096];
+    loop {
+        let mut needed = 0u32;
+        let bytes = (buf.len() * 4) as u32;
+        // SAFETY: the buffer's size in bytes is passed.
+        if unsafe { K32EnumProcesses(buf.as_mut_ptr(), bytes, &mut needed) } == 0 {
+            return Vec::new();
+        }
+        if needed < bytes {
+            buf.truncate(needed as usize / 4);
+            return buf;
+        }
+        buf = vec![0u32; buf.len() * 2];
+    }
+}
+
+/// The processes now running by toolhelp: pid -> (parent pid, image name).
+pub fn snapshot() -> HashMap<u32, (u32, String)> {
+    let mut rows = HashMap::with_capacity(1024);
+    // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API requires.
+    unsafe {
+        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return rows;
+        }
+        let mut e: ProcessEntry32W = std::mem::zeroed();
+        e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut ok = Process32FirstW(h, &mut e);
+        while ok != 0 {
+            let n = e
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(e.sz_exe_file.len());
+            rows.insert(
+                e.th32_process_id,
+                (
+                    e.th32_parent_process_id,
+                    String::from_utf16_lossy(&e.sz_exe_file[..n]),
+                ),
+            );
+            ok = Process32NextW(h, &mut e);
+        }
+        CloseHandle(h);
+    }
+    rows
+}
+
+/// A running process's creation time, parent, image path and command line, as far as limited access allows.
+pub fn read_process(pid: u32) -> Info {
+    // SAFETY: the handle is checked and closed; buffers are sized as passed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return Info::default();
+        }
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let start = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+            c.ticks()
+        } else {
+            0
+        };
+        let mut basic: ProcessBasicInformation = std::mem::zeroed();
+        let ppid = (NtQueryInformationProcess(
+            h,
+            PROCESS_BASIC_INFORMATION,
+            (&mut basic as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        ) >= 0)
+            .then_some(basic.inherited_from_unique_process_id as u32);
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let path = (QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0)
+            .then(|| String::from_utf16_lossy(&buf[..len as usize]));
+        let cmdline = command_line(h).map(|s| redact(&s));
+        CloseHandle(h);
+        Info {
+            start,
+            ppid,
+            path,
+            cmdline,
+        }
+    }
+}
+
+/// The command line of the process behind `h` (ProcessCommandLineInformation).
+unsafe fn command_line(h: Handle) -> Option<String> {
+    let mut need = 0u32;
+    // SAFETY: a zero-length query only reports the size needed.
+    let st = unsafe {
+        NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut need,
+        )
+    };
+    if st != STATUS_INFO_LENGTH_MISMATCH || need == 0 || need > 1 << 20 {
+        return None;
+    }
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    // SAFETY: the buffer holds `need` bytes, 8-aligned for the UNICODE_STRING at its start.
+    unsafe {
+        let st = NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            need,
+            &mut need,
+        );
+        if st < 0 {
+            return None;
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeString);
+        if us.buffer.is_null() || us.length == 0 {
+            return Some(String::new());
+        }
+        let s = std::slice::from_raw_parts(us.buffer, us.length as usize / 2);
+        Some(String::from_utf16_lossy(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(r: &[(u32, u32, &str)]) -> HashMap<u32, (u32, String)> {
+        r.iter().map(|&(a, b, c)| (a, (b, c.to_string()))).collect()
+    }
+
+    fn ids(r: &[(u32, u32, &str)]) -> Vec<u32> {
+        r.iter().map(|x| x.0).collect()
+    }
+
+    #[test]
+    fn chain_reads_through_exited_parents_and_refuses_reused_pids() {
+        let mut t = Table::default();
+        let mut starts = HashMap::from([(4, 10), (100, 20), (200, 30), (300, 40)]);
+        let mut read = |pid: u32| Info {
+            start: starts[&pid],
+            cmdline: Some(format!("cmd {pid}")),
+            ..Info::default()
+        };
+        let a = [
+            (4, 0, "explorer.exe"),
+            (100, 4, "pythonw.exe"),
+            (200, 100, "powershell.exe"),
+        ];
+        t.update(&ids(&a), &named(&a), 100, &mut read);
+        let b = [
+            (4, 0, "explorer.exe"),
+            (200, 100, "powershell.exe"),
+            (300, 200, "tar.exe"),
+        ];
+        let fresh = t.update(&ids(&b), &named(&b), 200, &mut read);
+        assert_eq!(fresh.len(), 1);
+        let tar = t.alive[&300].clone();
+        let c = t.chain(&tar);
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert!(
+            c[0].contains("powershell.exe")
+                && c[1].contains("pythonw.exe")
+                && c[1].contains("\"alive\":false")
+        );
+        assert!(c[2].contains("explorer.exe"));
+        // pid 100 reused by a process started after tar: not tar's grandparent
+        starts.insert(100, 50);
+        let mut read = |pid: u32| Info {
+            start: starts[&pid],
+            ..Info::default()
+        };
+        let c3 = [
+            (4, 0, "explorer.exe"),
+            (100, 4, "notepad.exe"),
+            (200, 100, "powershell.exe"),
+            (300, 200, "tar.exe"),
+        ];
+        t.update(&ids(&c3), &named(&c3), 300, &mut read);
+        let c = t.chain(&tar);
+        assert!(c[1].contains("pythonw.exe"), "{c:?}");
+    }
+
+    #[test]
+    fn a_pid_list_alone_reads_parent_and_image_from_the_process() {
+        let mut t = Table::default();
+        let mut read = |pid: u32| match pid {
+            7 => Info {
+                start: 5,
+                ppid: Some(3),
+                path: Some("C:\\Windows\\System32\\tar.exe".into()),
+                cmdline: Some("tar -xf a".into()),
+            },
+            _ => Info::default(),
+        };
+        let fresh = t.update(&[7, 8], &HashMap::new(), 10, &mut read);
+        assert_eq!((fresh[0].ppid, fresh[0].image.as_str()), (3, "tar.exe"));
+        assert_eq!(fresh[1].image, UNKNOWN_IMAGE);
+        // listed again without a snapshot: the same process, not read again
+        assert!(t.update(&[7, 8], &HashMap::new(), 11, &mut read).is_empty());
+        // a snapshot names the unknown one
+        assert_eq!(t.fill(&named(&[(8, 1, "svchost.exe")])), 1);
+        assert_eq!(
+            (t.alive[&8].ppid, t.alive[&8].image.as_str()),
+            (1, "svchost.exe")
+        );
+    }
+
+    #[test]
+    fn an_unknown_parent_ends_the_chain_by_pid() {
+        let mut t = Table::default();
+        let mut read = |_| Info {
+            start: 5,
+            ..Info::default()
+        };
+        let a = [(9, 77, "conhost.exe")];
+        t.update(&ids(&a), &named(&a), 1, &mut read);
+        let p = t.alive[&9].clone();
+        assert!(p.is_console_host());
+        assert_eq!(
+            t.chain(&p),
+            vec!["{\"pid\":77,\"unknown\":true}".to_string()]
+        );
+    }
+
+    #[test]
+    fn json_cut_shortens_only_the_command_line() {
+        let p = Proc {
+            pid: 1,
+            ppid: 0,
+            start: 2,
+            image: "a.exe".into(),
+            path: None,
+            cmdline: Some("abcdef".into()),
+            seen: 0,
+            gone: None,
+        };
+        assert!(p.json_cut(Some(3)).contains("\"cmdline\":\"abc...\""));
+        assert!(p.json_cut(Some(6)).contains("\"cmdline\":\"abcdef\""));
+        assert_eq!(p.json(), p.json_cut(None));
+    }
+
+    #[test]
+    fn exited_processes_age_out() {
+        let mut t = Table::default();
+        let mut read = |_| Info::default();
+        t.update(&[9], &HashMap::new(), 1, &mut read);
+        t.update(&[], &HashMap::new(), 2, &mut read);
+        assert_eq!(t.dead.len(), 1);
+        t.update(&[], &HashMap::new(), 3 + KEEP_DEAD_TICKS, &mut read);
+        assert!(t.dead.is_empty());
+    }
+
+    #[test]
+    fn reads_this_process() {
+        let me = unsafe { GetCurrentProcessId() };
+        let info = read_process(me);
+        assert!(info.start > 0);
+        assert!(info.path.unwrap().to_ascii_lowercase().ends_with(".exe"));
+        assert!(info.cmdline.is_some_and(|c| !c.is_empty()));
+        let snap = snapshot();
+        assert_eq!(info.ppid, snap.get(&me).map(|r| r.0));
+        assert!(pids().contains(&me));
+    }
+
+    #[test]
+    #[ignore]
+    fn poll_cost() {
+        let n = 50;
+        let t = std::time::Instant::now();
+        let mut count = 0;
+        for _ in 0..n {
+            count = pids().len();
+        }
+        let list = t.elapsed().as_micros() / n;
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            snapshot();
+        }
+        let snap = t.elapsed().as_micros() / 5;
+        let all = pids();
+        let t = std::time::Instant::now();
+        for &p in &all {
+            let _ = read_process(p);
+        }
+        let read = t.elapsed().as_micros() / all.len().max(1) as u128;
+        println!("{count} pids: list {list} us; snapshot {snap} us; read {read} us each");
+    }
+}

@@ -1,0 +1,535 @@
+//! winwatch: a record of the windows that appear on this desktop and of the consoles started for console programs,
+//! each with its process, parent chain and command line, so a window that background work opens can be traced to
+//! the work from the record, without asking whoever saw it.
+//!
+//! `winwatch run` stays resident, started hidden by the machine's service manager. It does two things:
+//! - every POLL_MS it lists the running process ids and reads each new process once: parent, creation time, image
+//!   path and command line (arguments that look like credentials masked). A new conhost.exe or OpenConsole.exe is a
+//!   console started for its parent: a console program that got a console of its own. The last CONSOLE_LOOKBACK of
+//!   them are kept, and with `--consoles` each is also written as a `console-host` record.
+//! - an out-of-context WinEvent hook gets each window shown (EVENT_OBJECT_SHOW). A visible top-level one is written
+//!   as a `window` record: class, position, style, its owner process and the owner's chain, and for a console or
+//!   terminal window the consoles started in the CONSOLE_LOOKBACK before it, each with its client's chain. Captions
+//!   are kept for console and terminal windows only; other windows' titles stay out of the record.
+//!
+//! Records go to the record folder (WINWATCH_HOME, by default `.pillars/winwatch` in the user's profile): windows to
+//! `windows.jsonl`, rolled at ROLL_BYTES to `windows.jsonl.1`, and console hosts to `consoles.jsonl`, rolled at
+//! CONSOLE_ROLL_BYTES, with their chains' command lines cut to CONSOLE_CMDLINE characters, since consoles start far
+//! more often than windows appear. `state.json` there is the heartbeat. `winwatch recent
+//! [--minutes N] [--consoles]` prints recent records and `winwatch status` the heartbeat.
+//!
+//! Limits. A process that starts and exits between two polls is not read: a chain through it ends there, by pid. A
+//! chain is what winwatch saw, with a pid reused after its process exited refused by creation time. A window's owner
+//! is the process the system reports for it (for a classic console window, the console's client), and a chain is a
+//! record, not proof of which process asked for the window. Processes it cannot open are named by a toolhelp
+//! snapshot every FILL_S, without a command line. Other sessions and desktops are not seen.
+
+mod ffi;
+mod procs;
+mod record;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ffi::*;
+use procs::{Proc, Table, pids, read_process, snapshot};
+use record::{TICKS_PER_SEC, iso, js, js_opt};
+
+const POLL_MS: u64 = 100;
+const FILL_S: u64 = 5;
+const HEARTBEAT_S: u64 = 30;
+const ROLL_BYTES: u64 = 8 << 20;
+const CONSOLE_ROLL_BYTES: u64 = 16 << 20;
+const CONSOLE_CMDLINE: usize = 300;
+/// Consoles started this long before a console or terminal window are listed with it.
+const CONSOLE_LOOKBACK: u64 = 10 * TICKS_PER_SEC;
+/// The same window shown again within this is not recorded again.
+const REPEAT_TICKS: u64 = 2 * TICKS_PER_SEC;
+/// Window classes that are menus, tooltips, shadows and input helpers: shown constantly, never a program's window.
+const NOISE: [&str; 9] = [
+    "tooltips_class32",
+    "SysShadow",
+    "#32768",
+    "IME",
+    "MSCTFIME UI",
+    "ForegroundStaging",
+    "Xaml_WindowedPopupClass",
+    "Windows.UI.Input.InputSite.WindowClass",
+    "DummyDWMListenerWindow",
+];
+/// Console and terminal window classes: their captions are kept, and recent consoles are listed with them.
+const CONSOLE_CLASSES: [&str; 3] = [
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+    "PseudoConsoleWindow",
+];
+const TERMINAL_IMAGES: [&str; 3] = ["windowsterminal.exe", "openconsole.exe", "conhost.exe"];
+
+struct Shared {
+    table: Mutex<Table>,
+    /// (when, the console host, its client) for consoles started in the last CONSOLE_LOOKBACK.
+    consoles: Mutex<VecDeque<(u64, Proc, Option<Proc>)>>,
+    shown: Mutex<HashMap<usize, u64>>,
+    log: Mutex<Log>,
+    log_consoles: bool,
+    me: u32,
+}
+
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+struct Log {
+    dir: PathBuf,
+    windows: u64,
+    consoles: u64,
+    errors: u64,
+    last_error: Option<String>,
+}
+
+impl Log {
+    /// Appends a line to `name` (.jsonl), first rolling it to `name.1` when it is over `roll` bytes.
+    fn write(&mut self, name: &str, roll: u64, line: &str) {
+        let path = self.dir.join(name);
+        if fs::metadata(&path).is_ok_and(|m| m.len() > roll) {
+            let _ = fs::rename(&path, self.dir.join(format!("{name}.1")));
+        }
+        let res = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+        if let Err(e) = res {
+            self.errors += 1;
+            self.last_error = Some(format!("{}: {e}", path.display()));
+        }
+    }
+}
+
+fn now() -> u64 {
+    let mut ft = FileTime::default();
+    // SAFETY: writes one FILETIME.
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    ft.ticks()
+}
+
+fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("WINWATCH_HOME") {
+        return PathBuf::from(h);
+    }
+    let user = std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    user.join(".pillars").join("winwatch")
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Holds `dir/winwatch.lock` open with no sharing for the life of the process; None when another winwatch holds it.
+fn single_instance(dir: &Path) -> Option<Handle> {
+    let p = wide(&dir.join("winwatch.lock").to_string_lossy());
+    // SAFETY: a null-terminated path; the handle is kept open on purpose until exit.
+    let h = unsafe {
+        CreateFileW(
+            p.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(h)
+}
+
+/// One poll: new processes go into the table, and each new console host is kept with its client (and written,
+/// with `--consoles`). With `named` (a toolhelp snapshot), processes not yet named are named from it.
+fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool) {
+    let list = pids();
+    let t = now();
+    let empty = HashMap::new();
+    let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = table.update(&list, named.unwrap_or(&empty), t, &mut read_process);
+    if let Some(named) = named {
+        table.fill(named);
+    }
+    if baseline {
+        return;
+    }
+    for host in fresh.iter().filter(|p| p.is_console_host()) {
+        let client = table.find(host.ppid, host.start).cloned();
+        let line = s.log_consoles.then(|| {
+            let cut = Some(CONSOLE_CMDLINE);
+            let chain = client
+                .as_ref()
+                .map(|c| table.chain_cut(c, cut))
+                .unwrap_or_default();
+            format!(
+                "{{\"kind\":\"console-host\",\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
+                js(&iso(t)),
+                host.json(),
+                client.as_ref().map_or_else(
+                    || format!("{{\"pid\":{},\"unknown\":true}}", host.ppid),
+                    |c| c.json_cut(cut)
+                ),
+                chain.join(",")
+            )
+        });
+        let mut consoles = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
+        consoles.push_back((t, host.clone(), client));
+        while consoles.front().is_some_and(|c| c.0 + CONSOLE_LOOKBACK < t) {
+            consoles.pop_front();
+        }
+        drop(consoles);
+        let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.consoles += 1;
+        if let Some(line) = line {
+            log.write("consoles.jsonl", CONSOLE_ROLL_BYTES, &line);
+        }
+    }
+}
+
+fn text(hwnd: Hwnd, class: bool) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: the buffer length is passed.
+    let n = unsafe {
+        if class {
+            GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+        } else {
+            GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+        }
+    };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+unsafe extern "system" fn on_show(
+    _hook: Handle,
+    _event: u32,
+    hwnd: Hwnd,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _ms: u32,
+) {
+    if hwnd.is_null() || object != 0 || child != 0 {
+        return;
+    }
+    let Some(s) = SHARED.get() else { return };
+    // SAFETY: plain queries on a window handle the system gave; a stale one makes them fail, not fault.
+    let (root, visible, pid) = unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (
+            GetAncestor(hwnd, GA_ROOT) == hwnd,
+            IsWindowVisible(hwnd) != 0,
+            pid,
+        )
+    };
+    if !root || !visible || pid == 0 || pid == s.me {
+        return;
+    }
+    let class = text(hwnd, true);
+    if NOISE.contains(&class.as_str()) {
+        return;
+    }
+    let t = now();
+    {
+        let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
+        if shown
+            .get(&(hwnd as usize))
+            .is_some_and(|&w| w + REPEAT_TICKS > t)
+        {
+            return;
+        }
+        shown.insert(hwnd as usize, t);
+        if shown.len() > 4096 {
+            shown.retain(|_, w| *w + REPEAT_TICKS > t);
+        }
+    }
+    record_window(s, hwnd, pid, class, t);
+}
+
+fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
+    let mut rect = Rect::default();
+    // SAFETY: plain queries on the window handle.
+    let (style, exstyle) = unsafe {
+        GetWindowRect(hwnd, &mut rect);
+        (
+            GetWindowLongPtrW(hwnd, GWL_STYLE),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+        )
+    };
+    let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
+    if table.find(pid, 0).is_none() {
+        // started since the last poll: take it in now
+        table.update(&pids(), &HashMap::new(), now(), &mut read_process);
+    }
+    let owner = table.find(pid, 0).cloned();
+    let chain = owner.as_ref().map(|o| table.chain(o)).unwrap_or_default();
+    let image = owner
+        .as_ref()
+        .map(|o| o.image.to_ascii_lowercase())
+        .unwrap_or_default();
+    let consoleish =
+        CONSOLE_CLASSES.contains(&class.as_str()) || TERMINAL_IMAGES.contains(&image.as_str());
+    let title = consoleish.then(|| text(hwnd, false));
+    let consoles = if consoleish {
+        let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter()
+            .filter(|c| c.0 + CONSOLE_LOOKBACK >= t)
+            .map(|(at, host, client)| {
+                format!(
+                    "{{\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
+                    js(&iso(*at)),
+                    host.json(),
+                    client
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), Proc::json),
+                    client
+                        .as_ref()
+                        .map(|c| table.chain(c))
+                        .unwrap_or_default()
+                        .join(",")
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    drop(table);
+    let line = format!(
+        "{{\"kind\":\"window\",\"at\":{},\"hwnd\":\"{:#x}\",\"class\":{},\"title\":{},\"rect\":[{},{},{},{}],\"style\":\"{:#x}\",\"exstyle\":\"{:#x}\",\"owner\":{},\"chain\":[{}],\"consoles\":[{}]}}",
+        js(&iso(t)),
+        hwnd as usize,
+        js(&class),
+        js_opt(title.as_deref()),
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        style as usize as u32,
+        exstyle as usize as u32,
+        owner
+            .as_ref()
+            .map_or_else(|| format!("{{\"pid\":{pid},\"unknown\":true}}"), Proc::json),
+        chain.join(","),
+        consoles.join(",")
+    );
+    let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    log.windows += 1;
+    log.write("windows.jsonl", ROLL_BYTES, &line);
+}
+
+struct Costs {
+    polls: u64,
+    poll_us: u128,
+    fills: u64,
+    fill_us: u128,
+}
+
+fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
+    let tracked = s
+        .table
+        .lock()
+        .map(|t| t.alive.len() + t.dead.len())
+        .unwrap_or(0);
+    let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    let body = format!(
+        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{}}}\n",
+        s.me,
+        read_process(s.me).start,
+        js(&iso(started)),
+        js(&iso(now())),
+        c.polls,
+        c.poll_us / u128::from(c.polls.max(1)),
+        c.fills,
+        c.fill_us / u128::from(c.fills.max(1)),
+        tracked,
+        log.windows,
+        log.consoles,
+        s.log_consoles,
+        log.errors,
+        js_opt(log.last_error.as_deref())
+    );
+    drop(log);
+    let tmp = dir.join("state.json.tmp");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, dir.join("state.json"));
+    }
+}
+
+fn run(poll_ms: u64, log_consoles: bool) -> i32 {
+    let dir = home();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("winwatch: cannot make {}: {e}", dir.display());
+        return 1;
+    }
+    let Some(_lock) = single_instance(&dir) else {
+        println!("{} another winwatch holds the lock; exiting", iso(now()));
+        return 0;
+    };
+    let shared = Shared {
+        table: Mutex::new(Table::default()),
+        consoles: Mutex::new(VecDeque::new()),
+        shown: Mutex::new(HashMap::new()),
+        log: Mutex::new(Log {
+            dir: dir.clone(),
+            windows: 0,
+            consoles: 0,
+            errors: 0,
+            last_error: None,
+        }),
+        log_consoles,
+        // SAFETY: no arguments.
+        me: unsafe { GetCurrentProcessId() },
+    };
+    if SHARED.set(shared).is_err() {
+        return 1;
+    }
+    let s = SHARED.get().expect("set");
+    let started = now();
+    poll(s, Some(&snapshot()), true);
+    std::thread::spawn(move || {
+        let mut c = Costs {
+            polls: 0,
+            poll_us: 0,
+            fills: 0,
+            fill_us: 0,
+        };
+        let mut fill = Instant::now();
+        let mut beat = Instant::now() - Duration::from_secs(HEARTBEAT_S);
+        loop {
+            let t0 = Instant::now();
+            if fill.elapsed() >= Duration::from_secs(FILL_S) {
+                poll(s, Some(&snapshot()), false);
+                c.fills += 1;
+                c.fill_us += t0.elapsed().as_micros();
+                fill = Instant::now();
+            } else {
+                poll(s, None, false);
+                c.polls += 1;
+                c.poll_us += t0.elapsed().as_micros();
+            }
+            if beat.elapsed() >= Duration::from_secs(HEARTBEAT_S) {
+                heartbeat(s, &dir, started, &c);
+                beat = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(poll_ms).saturating_sub(t0.elapsed()));
+        }
+    });
+    // SAFETY: the hook procedure lives for the process; this thread pumps its messages until the process ends.
+    unsafe {
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            on_show,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if hook.is_null() {
+            eprintln!("winwatch: SetWinEventHook failed (is this an interactive desktop?)");
+            return 1;
+        }
+        println!(
+            "{} winwatch {} recording to {}",
+            iso(now()),
+            s.me,
+            home().display()
+        );
+        let mut msg: Msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    0
+}
+
+/// The `"at"` of a record line, as written by this tool.
+fn line_at(line: &str) -> Option<&str> {
+    let i = line.find("\"at\":\"")? + 6;
+    line.get(i..i + 24)
+}
+
+fn recent(minutes: u64, consoles: bool) -> i32 {
+    let dir = home();
+    let since = iso(now().saturating_sub(minutes * 60 * TICKS_PER_SEC));
+    let mut n = 0;
+    let mut files = vec!["windows.jsonl.1", "windows.jsonl"];
+    if consoles {
+        files.extend(["consoles.jsonl.1", "consoles.jsonl"]);
+    }
+    for name in files {
+        let Ok(body) = fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        for line in body.lines() {
+            if line_at(line).is_some_and(|a| a >= since.as_str()) {
+                println!("{line}");
+                n += 1;
+            }
+        }
+    }
+    eprintln!("winwatch: {n} record(s) since {since}");
+    0
+}
+
+fn status() -> i32 {
+    match fs::read_to_string(home().join("state.json")) {
+        Ok(s) => {
+            print!("{s}");
+            0
+        }
+        Err(e) => {
+            eprintln!("winwatch: no state ({e})");
+            1
+        }
+    }
+}
+
+const USAGE: &str =
+    "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let value = |f: &str, default: u64| {
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let code = match args.first().map(String::as_str) {
+        Some("run") => run(
+            value("--poll-ms", POLL_MS).clamp(20, 5000),
+            flag("--consoles"),
+        ),
+        Some("recent") => recent(value("--minutes", 60), flag("--consoles")),
+        Some("status") => status(),
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_at_reads_the_record_time() {
+        let l = format!(
+            "{{\"kind\":\"window\",\"at\":{},\"x\":1}}",
+            js(&iso(record::UNIX_EPOCH_TICKS))
+        );
+        assert_eq!(line_at(&l), Some("1970-01-01T00:00:00.000Z"));
+    }
+}

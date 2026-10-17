@@ -1,0 +1,151 @@
+//! The Win32 calls winwatch makes. Declared here, so the package has no downloaded crates.
+#![allow(non_snake_case, clippy::upper_case_acronyms)]
+
+use core::ffi::c_void;
+
+pub type Handle = *mut c_void;
+pub type Hwnd = *mut c_void;
+pub type EventProc = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32);
+
+pub const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+pub const TH32CS_SNAPPROCESS: u32 = 0x2;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const PROCESS_BASIC_INFORMATION: u32 = 0;
+pub const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+pub const EVENT_OBJECT_SHOW: u32 = 0x8002;
+pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0;
+pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x2;
+pub const GA_ROOT: u32 = 2;
+pub const GWL_STYLE: i32 = -16;
+pub const GWL_EXSTYLE: i32 = -20;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const OPEN_ALWAYS: u32 = 4;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+#[repr(C)]
+pub struct ProcessEntry32W {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub th32_default_heap_id: usize,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct FileTime {
+    pub low: u32,
+    pub high: u32,
+}
+
+impl FileTime {
+    pub fn ticks(self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low)
+    }
+}
+
+#[repr(C)]
+pub struct ProcessBasicInformation {
+    pub exit_status: isize,
+    pub peb_base_address: *mut c_void,
+    pub affinity_mask: usize,
+    pub base_priority: isize,
+    pub unique_process_id: usize,
+    pub inherited_from_unique_process_id: usize,
+}
+
+#[repr(C)]
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *mut u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+pub struct Msg {
+    pub hwnd: Hwnd,
+    pub message: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+    pub time: u32,
+    pub pt_x: i32,
+    pub pt_y: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+    pub fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    pub fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    pub fn CloseHandle(h: Handle) -> i32;
+    pub fn K32EnumProcesses(pids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
+    pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    pub fn GetProcessTimes(
+        h: Handle,
+        c: *mut FileTime,
+        e: *mut FileTime,
+        k: *mut FileTime,
+        u: *mut FileTime,
+    ) -> i32;
+    pub fn QueryFullProcessImageNameW(h: Handle, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+    pub fn GetSystemTimeAsFileTime(ft: *mut FileTime);
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    pub fn NtQueryInformationProcess(
+        h: Handle,
+        class: u32,
+        buf: *mut c_void,
+        len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn SetWinEventHook(
+        min: u32,
+        max: u32,
+        module: Handle,
+        proc: EventProc,
+        pid: u32,
+        tid: u32,
+        flags: u32,
+    ) -> Handle;
+    pub fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    pub fn TranslateMessage(msg: *const Msg) -> i32;
+    pub fn DispatchMessageW(msg: *const Msg) -> isize;
+    pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    pub fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
+    pub fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
+    pub fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+    pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
+    pub fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+}
