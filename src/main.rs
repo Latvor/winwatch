@@ -4,9 +4,9 @@
 //!
 //! `winwatch run` stays resident, started hidden by the machine's service manager. It does two things:
 //! - every POLL_MS it lists the running process ids and reads each new process once: parent, creation time, image
-//!   path and command line (arguments that look like credentials masked). A new conhost.exe or OpenConsole.exe is a
-//!   console started for its parent: a console program that got a console of its own. The last CONSOLE_LOOKBACK of
-//!   them are kept, and with `--consoles` each is also written as a `console-host` record.
+//!   path and command line (arguments that look like credentials masked). Polling recognizes console hosts as
+//!   conhost.exe or OpenConsole.exe. Their clients and ancestry are diagnostic context; recognized hosts are kept
+//!   for CONSOLE_LOOKBACK, and `--consoles` attempts separate console-host records.
 //! - an out-of-context WinEvent hook receives window-show events (EVENT_OBJECT_SHOW). An eligible visible top-level
 //!   event attempts a `window` record: class, position, style, owner process and ancestry, and for a console or
 //!   terminal window the consoles started in the CONSOLE_LOOKBACK before it, each with its client's chain. Captions
