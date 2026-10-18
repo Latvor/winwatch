@@ -38,7 +38,7 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 - **Reused pids.** A pid reused after its process exited is refused by creation time.
 - **A record, not proof.** A chain is what winwatch saw, not proof of which process asked for a window.
 - **Processes it cannot open.** They are named by a toolhelp snapshot every 5 s, without a command line.
-- **Coverage.** Other sessions and desktops are not seen.
+- **Coverage.** Window events cover the resident's interactive desktop. Process enumeration can include processes outside that desktop where access permits.
 - **Single instance.** One instance runs at a time; it holds `winwatch.lock` in the record folder.
 
 ## Build and check
@@ -54,3 +54,36 @@ cargo test --offline --release -- --ignored --nocapture poll_cost
 ```
 
 The last command prints what a poll costs on this machine.
+
+## Source and installed callers
+
+This repository owns the winwatch recorder, its retained tests, build and package launchers. Fleet-manager owns the
+managed window-watch task, resident supervision and service-health configuration. Moving source does not reconfigure
+that task or replace a running resident.
+
+Build from the repository root with the commands above. A release package contains the release-built `winwatch.exe`
+and the `winwatch` and `winwatch.cmd` launchers from this repository in one directory. Both launchers invoke that
+package executable directly, forward arguments and preserve its exit status. They do not build source or choose a
+machine-tools fallback. Install the package or point the existing command entrypoints and managed task at its
+immutable release location through their owning operator. The existing commands and `WINWATCH_HOME` record format
+remain unchanged. Preserve the previous release and running resident until the operator performs its qualified swap.
+
+For an isolated read-interface check, set `WINWATCH_HOME` to an owned fixture directory containing synthetic records
+before invoking `recent` or `status`. A separate record directory does not isolate the resident's process enumeration;
+do not use `run` as a privacy-isolated fixture merely by changing that variable.
+
+Command-line filtering is heuristic rather than a confidentiality guarantee. Unrecognized values, parts of quoted
+arguments containing spaces, image paths and terminal captions can remain. Heartbeat presence and recording counters
+also do not prove fresh process liveness, successful persistence or complete window-hook coverage.
+
+## Source lineage
+
+The crate was extracted with Git subtree history from the private `nestharus/machine-tools` repository, where its
+introduction is `9901743e6f9e858bf26e7b6902d7cd095233c945` and the unchanged source was retained at
+`e679c869649c5f9447b57bad5d171893cb4d3ff1`. The derived subtree commit is
+`e1287387e54990791f823cf936a89fa8e2adbcc5`; subtree extraction changes commit identities while retaining the selected
+source tree, authorship and commit message. Original repository history remains intact.
+
+The command launchers originated in machine-tools revisions `39d2be179b041513bef442d2883f9d65a2473488` and
+`41eef9fe068db605ed71e73d3f692247ee56a9e6`. Their package location is adapted here; the recorder's Rust implementation,
+manifests and original embedded test fixtures are reused without a behavior rewrite.

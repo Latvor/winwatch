@@ -1,0 +1,3 @@
+#!/bin/sh
+# Invoke the executable in the installed package; packaging supplies this directory's winwatch.exe.
+exec "$(dirname "$0")/winwatch.exe" "$@"
