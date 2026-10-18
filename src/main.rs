@@ -1,14 +1,14 @@
-//! winwatch: a record of the windows that appear on this desktop and of the consoles started for console programs,
-//! each with its process, parent chain and command line, so a window that background work opens can be traced to
-//! the work from the record, without asking whoever saw it.
+//! winwatch: diagnostic observations of windows shown on this desktop and console hosts discovered by polling,
+//! with process and ancestry context that can help trace background work. Access, timing, collection handoffs and
+//! persistence can omit evidence; the records are not proof of which work requested a window.
 //!
 //! `winwatch run` stays resident, started hidden by the machine's service manager. It does two things:
 //! - every POLL_MS it lists the running process ids and reads each new process once: parent, creation time, image
 //!   path and command line (arguments that look like credentials masked). A new conhost.exe or OpenConsole.exe is a
 //!   console started for its parent: a console program that got a console of its own. The last CONSOLE_LOOKBACK of
 //!   them are kept, and with `--consoles` each is also written as a `console-host` record.
-//! - an out-of-context WinEvent hook gets each window shown (EVENT_OBJECT_SHOW). A visible top-level one is written
-//!   as a `window` record: class, position, style, its owner process and the owner's chain, and for a console or
+//! - an out-of-context WinEvent hook receives window-show events (EVENT_OBJECT_SHOW). An eligible visible top-level
+//!   event attempts a `window` record: class, position, style, owner process and ancestry, and for a console or
 //!   terminal window the consoles started in the CONSOLE_LOOKBACK before it, each with its client's chain. Captions
 //!   are kept for console and terminal windows only; other windows' titles stay out of the record.
 //!
@@ -19,10 +19,11 @@
 //! [--minutes N] [--consoles]` prints recent records and `winwatch status` the heartbeat.
 //!
 //! Limits. A process that starts and exits between two polls is not read: a chain through it ends there, by pid. A
-//! chain is what winwatch saw, with a pid reused after its process exited refused by creation time. A window's owner
-//! is the process the system reports for it (for a classic console window, the console's client), and a chain is a
-//! record, not proof of which process asked for the window. Processes it cannot open are named by a toolhelp
-//! snapshot every FILL_S, without a command line. Other sessions and desktops are not seen.
+//! chain is what winwatch saw. Known creation times help match parents, but PID reuse between polls can be missed.
+//! A current-owner lookup can also select a retained dead generation. The system supplies each window's owner.
+//! An ancestry chain is a record, not proof of which process asked for the window. Processes it cannot open are named
+//! by a toolhelp snapshot every FILL_S, without a command line. Window events cover the resident's interactive desktop;
+//! accessible process enumeration can extend beyond it.
 
 mod ffi;
 mod procs;

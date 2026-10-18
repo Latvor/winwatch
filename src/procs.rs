@@ -405,6 +405,8 @@ mod tests {
         };
         let fresh = t.update(&[7, 8], &HashMap::new(), 10, &mut read);
         assert_eq!((fresh[0].ppid, fresh[0].image.as_str()), (3, "tar.exe"));
+        assert_eq!(fresh[0].cmdline.as_deref(), Some("tar -xf a"));
+        assert_eq!(t.alive[&7].cmdline.as_deref(), Some("tar -xf a"));
         assert_eq!(fresh[1].image, UNKNOWN_IMAGE);
         // listed again without a snapshot: the same process, not read again
         assert!(t.update(&[7, 8], &HashMap::new(), 11, &mut read).is_empty());
