@@ -69,6 +69,8 @@ impl Proc {
 #[derive(Default, Clone, Debug)]
 pub struct Info {
     pub start: u64,
+    /// Exit FILETIME from the same handle as `start`: Some(0) while not exited, None if the query failed.
+    pub exit: Option<u64>,
     pub ppid: Option<u32>,
     pub path: Option<String>,
     pub cmdline: Option<String>,
@@ -167,13 +169,49 @@ impl Table {
         n
     }
 
-    /// The process `pid` that was running at `at` (creation ticks of its child, or 0 for "now"): the live one when
-    /// it started no later, else the newest exited one that did and had not exited before.
+    /// A fresh window-owner observation. Never borrows identity or metadata from a cached generation.
+    /// Failed/unknown times, an already exited process or birth after the window observation stay unknown.
+    pub fn observe_current(&mut self, pid: u32, at: u64, info: Info) -> Option<Proc> {
+        if info.start == 0 || info.start > at || info.exit != Some(0) {
+            return None;
+        }
+        let mut seen = at;
+        if let Some(mut old) = self.alive.remove(&pid) {
+            if old.start == info.start {
+                seen = old.seen;
+            } else {
+                old.gone = Some(at);
+                self.dead.push_back(old);
+            }
+        }
+        let process = Proc {
+            pid,
+            ppid: info.ppid.unwrap_or(0),
+            start: info.start,
+            image: info
+                .path
+                .as_deref()
+                .map_or_else(|| UNKNOWN_IMAGE.to_string(), file_name),
+            path: info.path,
+            cmdline: info.cmdline,
+            seen,
+            gone: None,
+        };
+        self.alive.insert(pid, process.clone());
+        Some(process)
+    }
+
+    /// The cached process `pid` that was running at `at` (creation ticks of its child). With 0, only a cached live
+    /// entry is eligible; it is not a fresh generation check. Otherwise prefer the live one when it started no
+    /// later, else the newest exited one that did and had not exited before.
     pub fn find(&self, pid: u32, at: u64) -> Option<&Proc> {
         let fits =
             |p: &Proc| at == 0 || p.start == 0 || (p.start <= at && p.gone.is_none_or(|g| g >= at));
         if let Some(p) = self.alive.get(&pid).filter(|p| fits(p)) {
             return Some(p);
+        }
+        if at == 0 {
+            return None;
         }
         self.dead.iter().rev().find(|p| p.pid == pid && fits(p))
     }
@@ -264,10 +302,10 @@ pub fn read_process(pid: u32) -> Info {
             return Info::default();
         }
         let (mut c, mut e, mut k, mut u) = Default::default();
-        let start = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-            c.ticks()
+        let (start, exit) = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+            (c.ticks(), Some(e.ticks()))
         } else {
-            0
+            (0, None)
         };
         let mut basic: ProcessBasicInformation = std::mem::zeroed();
         let ppid = (NtQueryInformationProcess(
@@ -286,6 +324,7 @@ pub fn read_process(pid: u32) -> Info {
         CloseHandle(h);
         Info {
             start,
+            exit,
             ppid,
             path,
             cmdline,
@@ -397,6 +436,7 @@ mod tests {
         let mut read = |pid: u32| match pid {
             7 => Info {
                 start: 5,
+                exit: Some(0),
                 ppid: Some(3),
                 path: Some("C:\\Windows\\System32\\tar.exe".into()),
                 cmdline: Some("tar -xf a".into()),
@@ -432,6 +472,33 @@ mod tests {
         assert_eq!(
             t.chain(&p),
             vec!["{\"pid\":77,\"unknown\":true}".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_current_lookup_does_not_reuse_an_exited_generation() {
+        let mut table = Table::default();
+        let created = 134_368_754_092_362_087;
+        let mut read = |_| Info {
+            start: created,
+            ..Info::default()
+        };
+        table.update(
+            &[70648],
+            &named(&[(70648, 32720, "chrome.exe")]),
+            created + 1,
+            &mut read,
+        );
+        table.update(&[], &HashMap::new(), created + 10, &mut read);
+
+        assert!(
+            table.find(70648, 0).is_none(),
+            "a retained dead generation is not a current owner"
+        );
+        assert_eq!(
+            table.find(70648, created + 2).unwrap().image,
+            "chrome.exe",
+            "historical ancestry still has the retained generation"
         );
     }
 

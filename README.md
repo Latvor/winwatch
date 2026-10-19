@@ -6,7 +6,7 @@ Diagnostic observations of windows shown on the resident's desktop and console h
 
 - `winwatch run [--poll-ms N] [--consoles]` stays resident. The machine's service manager starts it hidden.
   - Every N ms (default 100) it lists the running process ids and reads each new process once: its parent, creation time, image path and command line. Arguments that look like credentials (values after `--token`, `--password` and similar flags, `key=value` pairs whose key names a secret, and tokens in common credential formats) are written as `[redacted]`.
-  - It installs an out-of-context WinEvent hook for windows being shown. It reads only the window and its owner; it injects nothing into other processes.
+  - It installs an out-of-context WinEvent hook for windows being shown. Each recorded window's owner is read afresh through a process handle, then the window's owner PID is checked again; it injects nothing into other processes.
   - With `--consoles`, the polling path also attempts separate console-host records.
 - `winwatch recent [--minutes N] [--consoles]` prints the records from the last N minutes (default 60): windows, plus console hosts with `--consoles`.
 - `winwatch status` prints the heartbeat.
@@ -35,7 +35,7 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 ## Limits
 
 - **Short-lived processes.** A process that starts and exits between two polls is not read; a chain through it ends there, by pid.
-- **Process identity.** Parent matching uses known creation times, but PID reuse between observations with the same parent and image can be missed. A current-owner lookup can also select a retained dead generation before the next poll. Attribution remains provisional.
+- **Process identity.** A window-owner record requires a fresh known creation time, no observed process exit, creation no later than the window observation, and the same window-owner PID after the process read. Failed reads or changed owners produce an unknown owner without cached ancestry. Cached dead generations remain available for historical parent matching, never as current owners. The window and process queries are separate samples, so this is not an atomic ownership proof. Parent matching still uses cached observations: PID reuse between polls with the same parent and image, unknown times and approximate exit observations can leave ancestry ambiguous. Attribution remains provisional.
 - **A record, not proof.** A chain is what winwatch saw, not proof of which process asked for a window.
 - **Processes it cannot open.** They are named by a toolhelp snapshot every 5 s, without a command line.
 - **Coverage.** Window events cover the resident's interactive desktop. Process enumeration can include processes outside that desktop where access permits.
