@@ -8,7 +8,7 @@ Diagnostic observations of windows shown on the resident's desktop and console h
   - Every N ms (default 100) it lists the running process ids and reads each new process once: its parent, creation time, image path and command line. Arguments that look like credentials (values after `--token`, `--password` and similar flags, `key=value` pairs whose key names a secret, and tokens in common credential formats) are written as `[redacted]`.
   - It installs an out-of-context WinEvent hook for windows being shown. Each recorded window's owner is read afresh through a process handle, then the window's owner PID is checked again; it injects nothing into other processes.
   - With `--consoles`, the polling path also attempts separate console-host records.
-- `winwatch recent [--minutes N] [--consoles]` prints the records from the last N minutes (default 60): windows, plus console hosts with `--consoles`.
+- `winwatch recent [--minutes N] [--consoles]` prints retained records from the last N minutes (default 60): windows, plus console hosts with `--consoles`. Durations too large for the tick count saturate instead of wrapping into a shorter interval. File availability and retention still limit the result.
 - `winwatch status` prints the heartbeat.
 
 ## Records

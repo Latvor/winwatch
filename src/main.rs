@@ -74,7 +74,7 @@ const TERMINAL_IMAGES: [&str; 3] = ["windowsterminal.exe", "openconsole.exe", "c
 
 struct Shared {
     table: Mutex<Table>,
-    /// (when, the console host, its client) for consoles started in the last CONSOLE_LOOKBACK.
+    /// (observed_at, host, client) for queued console observations; window selection applies its own interval.
     consoles: Mutex<VecDeque<(u64, Proc, Option<Proc>)>>,
     shown: Mutex<HashMap<usize, u64>>,
     log: Mutex<Log>,
@@ -491,7 +491,8 @@ fn recent_from(
     consoles: bool,
     mut emit: impl FnMut(&str),
 ) -> (usize, String) {
-    let since = iso(at.saturating_sub(minutes * 60 * TICKS_PER_SEC));
+    let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
+    let since = iso(at.saturating_sub(span));
     let mut n = 0;
     let mut files = vec!["windows.jsonl.1", "windows.jsonl"];
     if consoles {
@@ -650,6 +651,13 @@ mod tests {
         let window = record::UNIX_EPOCH_TICKS + 30 * TICKS_PER_SEC;
         for (label, observed, started, window, expected) in [
             ("preceding", window - 1, window - 2, window, true),
+            (
+                "old birth with recent observation",
+                window - 1,
+                record::UNIX_EPOCH_TICKS,
+                window,
+                true,
+            ),
             (
                 "lower boundary",
                 window - CONSOLE_LOOKBACK,
