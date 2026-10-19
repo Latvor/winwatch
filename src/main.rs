@@ -270,6 +270,10 @@ fn window_owner(
     table.observe_current(pid, at, info)
 }
 
+fn in_console_lookback(observed_at: u64, _host_started: u64, window_at: u64) -> bool {
+    observed_at + CONSOLE_LOOKBACK >= window_at
+}
+
 fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
     let mut rect = Rect::default();
     // SAFETY: plain queries on the window handle.
@@ -298,7 +302,7 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
     let consoles = if consoleish {
         let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
         list.iter()
-            .filter(|c| c.0 + CONSOLE_LOOKBACK >= t)
+            .filter(|c| in_console_lookback(c.0, c.1.start, t))
             .map(|(at, host, client)| {
                 format!(
                     "{{\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
@@ -542,6 +546,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_future_console_observation_is_not_prior_window_context() {
+        let window_at = record::UNIX_EPOCH_TICKS + 30 * TICKS_PER_SEC;
+        assert!(!in_console_lookback(window_at + 1, 0, window_at));
+    }
 
     fn cached_owner(gone: Option<u64>) -> Table {
         let old = Proc {
