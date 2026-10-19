@@ -484,9 +484,14 @@ fn line_at(line: &str) -> Option<&str> {
     line.get(i..i + 24)
 }
 
-fn recent(minutes: u64, consoles: bool) -> i32 {
-    let dir = home();
-    let since = iso(now().saturating_sub(minutes * 60 * TICKS_PER_SEC));
+fn recent_from(
+    dir: &Path,
+    at: u64,
+    minutes: u64,
+    consoles: bool,
+    mut emit: impl FnMut(&str),
+) -> (usize, String) {
+    let since = iso(at.saturating_sub(minutes * 60 * TICKS_PER_SEC));
     let mut n = 0;
     let mut files = vec!["windows.jsonl.1", "windows.jsonl"];
     if consoles {
@@ -498,11 +503,16 @@ fn recent(minutes: u64, consoles: bool) -> i32 {
         };
         for line in body.lines() {
             if line_at(line).is_some_and(|a| a >= since.as_str()) {
-                println!("{line}");
+                emit(line);
                 n += 1;
             }
         }
     }
+    (n, since)
+}
+
+fn recent(minutes: u64, consoles: bool) -> i32 {
+    let (n, since) = recent_from(&home(), now(), minutes, consoles, |line| println!("{line}"));
     eprintln!("winwatch: {n} record(s) since {since}");
     0
 }
@@ -551,6 +561,83 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_reads_owned_records_for_ordinary_boundary_and_oversized_requests() {
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("winwatch-reader-fixtures")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir_all(&root).unwrap();
+        let expired = r#"{"at":"1970-01-01T01:59:59.999Z","id":"expired-window"}"#;
+        let boundary = r#"{"at":"1970-01-01T02:00:00.000Z","id":"boundary-window"}"#;
+        let recent = r#"{"at":"1970-01-01T02:59:59.999Z","id":"recent-window"}"#;
+        let old_console = r#"{"at":"1970-01-01T01:00:00.000Z","id":"old-console"}"#;
+        let recent_console = r#"{"at":"1970-01-01T02:30:00.000Z","id":"recent-console"}"#;
+        fs::write(
+            root.join("windows.jsonl.1"),
+            format!("{expired}\n{boundary}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("windows.jsonl"), format!("{recent}\n")).unwrap();
+        fs::write(root.join("consoles.jsonl.1"), format!("{old_console}\n")).unwrap();
+        fs::write(root.join("consoles.jsonl"), format!("{recent_console}\n")).unwrap();
+        println!("retained synthetic reader fixture: {}", root.display());
+        let at = record::UNIX_EPOCH_TICKS + 180 * 60 * TICKS_PER_SEC;
+        for (label, minutes, consoles, expected) in [
+            ("ordinary60", 60, false, vec![boundary, recent]),
+            ("zero", 0, false, vec![]),
+            (
+                "last_safe_product",
+                30_744_573_456,
+                false,
+                vec![expired, boundary, recent],
+            ),
+            (
+                "first_overflow_product",
+                30_744_573_457,
+                false,
+                vec![expired, boundary, recent],
+            ),
+            (
+                "observed_witness",
+                1_u64 << 55,
+                false,
+                vec![expired, boundary, recent],
+            ),
+            ("maximum", u64::MAX, false, vec![expired, boundary, recent]),
+            (
+                "ordinary_consoles",
+                60,
+                true,
+                vec![boundary, recent, recent_console],
+            ),
+            (
+                "oversized_consoles",
+                u64::MAX,
+                true,
+                vec![expired, boundary, recent, old_console, recent_console],
+            ),
+        ] {
+            let mut lines = Vec::new();
+            let (count, since) = recent_from(&root, at, minutes, consoles, |line| {
+                lines.push(line.to_owned())
+            });
+            fs::write(root.join(format!("{label}-output.txt")), lines.join("\n")).unwrap();
+            fs::write(root.join(format!("{label}-query.txt")), format!("at={at}\nminutes={minutes}\nconsoles={consoles}\nsince={since}\ncount={count}\n")).unwrap();
+            assert_eq!(lines, expected, "{label}");
+            assert_eq!(count, expected.len(), "{label}");
+        }
+    }
 
     #[test]
     fn a_future_console_observation_is_not_prior_window_context() {
