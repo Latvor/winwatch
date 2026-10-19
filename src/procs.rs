@@ -1,5 +1,5 @@
-//! The process table winwatch keeps: every process seen, with its parent, creation time, image and command line read
-//! once when it is first seen, and exited ones kept for a while so a chain can still be read through them.
+//! The process table winwatch keeps: polling reads newly seen processes, and window-owner observations read fresh
+//! metadata even for an already cached generation. Exited observations remain available for historical ancestry.
 //!
 //! Each poll lists process ids only (EnumProcesses, well under a millisecond) and reads just the new ones. A full
 //! toolhelp snapshot (tens of milliseconds) is taken at start and every FILL_S after, for the parent and image of the

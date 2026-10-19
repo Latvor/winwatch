@@ -9,7 +9,8 @@
 //!   for CONSOLE_LOOKBACK, and `--consoles` attempts separate console-host records.
 //! - an out-of-context WinEvent hook receives window-show events (EVENT_OBJECT_SHOW). An eligible visible top-level
 //!   event attempts a `window` record: class, position, style, owner process and ancestry, and for a console or
-//!   terminal window the consoles started in the CONSOLE_LOOKBACK before it, each with its client's chain. Captions
+//!   terminal window the console hosts observed in the CONSOLE_LOOKBACK ending at its observation, each with its
+//!   client's chain. Captions
 //!   are kept for console and terminal windows only; other windows' titles stay out of the record.
 //!
 //! Records go to the record folder (WINWATCH_HOME, by default `.pillars/winwatch` in the user's profile): windows to
@@ -47,7 +48,7 @@ const HEARTBEAT_S: u64 = 30;
 const ROLL_BYTES: u64 = 8 << 20;
 const CONSOLE_ROLL_BYTES: u64 = 16 << 20;
 const CONSOLE_CMDLINE: usize = 300;
-/// Consoles started this long before a console or terminal window are listed with it.
+/// Console observations in this interval ending at a console or terminal window observation are candidates.
 const CONSOLE_LOOKBACK: u64 = 10 * TICKS_PER_SEC;
 /// The same window shown again within this is not recorded again.
 const REPEAT_TICKS: u64 = 2 * TICKS_PER_SEC;
@@ -270,8 +271,12 @@ fn window_owner(
     table.observe_current(pid, at, info)
 }
 
-fn in_console_lookback(observed_at: u64, _host_started: u64, window_at: u64) -> bool {
-    observed_at + CONSOLE_LOOKBACK >= window_at
+/// Bound the discovery sample on both sides. Unknown host birth remains unknown; a known future birth cannot
+/// describe prior context even if the earlier PID-list sample made discovery appear earlier.
+fn in_console_lookback(observed_at: u64, host_started: u64, window_at: u64) -> bool {
+    observed_at <= window_at
+        && window_at - observed_at <= CONSOLE_LOOKBACK
+        && (host_started == 0 || host_started <= window_at)
 }
 
 fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
@@ -551,6 +556,48 @@ mod tests {
     fn a_future_console_observation_is_not_prior_window_context() {
         let window_at = record::UNIX_EPOCH_TICKS + 30 * TICKS_PER_SEC;
         assert!(!in_console_lookback(window_at + 1, 0, window_at));
+    }
+
+    #[test]
+    fn console_context_respects_interval_boundaries_and_known_birth() {
+        let window = record::UNIX_EPOCH_TICKS + 30 * TICKS_PER_SEC;
+        for (label, observed, started, window, expected) in [
+            ("preceding", window - 1, window - 2, window, true),
+            (
+                "lower boundary",
+                window - CONSOLE_LOOKBACK,
+                window - CONSOLE_LOOKBACK,
+                window,
+                true,
+            ),
+            ("window boundary", window, window, window, true),
+            ("expired", window - CONSOLE_LOOKBACK - 1, 0, window, false),
+            ("future observation", window + 1, window - 2, window, false),
+            ("future birth", window - 1, window + 1, window, false),
+            ("unknown birth", window - 1, 0, window, true),
+            ("zero boundary", 0, 0, 0, true),
+            ("maximum boundary", u64::MAX, 0, u64::MAX, true),
+            (
+                "maximum lower boundary",
+                u64::MAX - CONSOLE_LOOKBACK,
+                0,
+                u64::MAX,
+                true,
+            ),
+            (
+                "maximum future observation",
+                u64::MAX,
+                0,
+                u64::MAX - 1,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                in_console_lookback(observed, started, window),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     fn cached_owner(gone: Option<u64>) -> Table {

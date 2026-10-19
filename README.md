@@ -20,7 +20,7 @@ The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user
   - `title`, kept only for console and terminal windows. Other windows' captions stay out of the record.
   - `owner`: the process the system reports for the window;
   - `chain`: the owner's parents, nearest first;
-  - `consoles`: for a console or terminal window, the consoles started in the 10 s before it, each with its host, client and the client's chain.
+  - `consoles`: for a console or terminal window, hosts first observed in the inclusive 10 s interval ending at the window observation, each with its host, client and the client's chain. A known host birth after the window is excluded; unknown birth remains recorded as unknown. This is an observation-time interval, not proof that every host was born within it.
 - `consoles.jsonl` (with `--consoles`, rolled at 16 MiB). Attempts a `console-host` record for each host first recognized by polling; callback-first discovery or later naming can omit a host. Each carries the host, its client (the console program it was started for, which is its parent) and the client's chain, with command lines cut to 300 characters.
 - `state.json`, the heartbeat, rewritten every 30 s. It holds counts, the average poll cost and any write error.
 
@@ -29,7 +29,7 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 ## Reading a window
 
 - **A classic console window** (`ConsoleWindowClass`): the owner is the console's client program.
-- **A Windows Terminal window** (`CASCADIA_HOSTING_WINDOW_CLASS`, owner `WindowsTerminal.exe`): when it is the default terminal, it opens one for a console handed to it. The consoles listed with the window are the candidates. The client that got a new console just before the window is the usual one.
+- **A Windows Terminal window** (`CASCADIA_HOSTING_WINDOW_CLASS`, owner `WindowsTerminal.exe`): when it is the default terminal, it opens one for a console handed to it. The listed recent console observations are candidates; their timing does not identify which one caused the terminal handoff.
 - **Any other window:** the owner and its chain.
 
 ## Limits
