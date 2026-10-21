@@ -14,9 +14,12 @@
 //!   are kept for console and terminal windows only; other windows' titles stay out of the record.
 //!
 //! Records go to the record folder (WINWATCH_HOME, by default `.pillars/winwatch` in the user's profile): windows to
-//! `windows.jsonl`, rolled at ROLL_BYTES to `windows.jsonl.1`, and console hosts to `consoles.jsonl`, rolled at
-//! CONSOLE_ROLL_BYTES, with their chains' command lines cut to CONSOLE_CMDLINE characters, since consoles start far
-//! more often than windows appear. `state.json` there is the heartbeat. `winwatch recent
+//! `windows.jsonl`, rolled at ROLL_BYTES through WINDOW_GENERATIONS older files (`windows.jsonl.1` the newest), and
+//! console hosts to `consoles.jsonl`, rolled at CONSOLE_ROLL_BYTES to one older file, with their chains' command lines
+//! cut to CONSOLE_CMDLINE characters, since consoles start far more often than windows appear. A window record lists
+//! at most WINDOW_CONSOLES of its candidate console hosts, the ones observed nearest to it, and counts the rest in
+//! `consoles_omitted`: on a busy machine the lookback holds hundreds, and listing them all kept the window history to
+//! hours. `state.json` there is the heartbeat. `winwatch recent
 //! [--minutes N] [--consoles]` prints recent records and `winwatch status` the heartbeat.
 //!
 //! Limits. A process that starts and exits between two polls is not read: a chain through it ends there, by pid. A
@@ -46,7 +49,11 @@ const POLL_MS: u64 = 100;
 const FILL_S: u64 = 5;
 const HEARTBEAT_S: u64 = 30;
 const ROLL_BYTES: u64 = 8 << 20;
+/// Older window files kept: `windows.jsonl.1` (newest) to `windows.jsonl.<WINDOW_GENERATIONS>`.
+const WINDOW_GENERATIONS: u32 = 4;
 const CONSOLE_ROLL_BYTES: u64 = 16 << 20;
+/// Candidate console hosts a window record lists, nearest to the window first kept; the rest are counted.
+const WINDOW_CONSOLES: usize = 16;
 const CONSOLE_CMDLINE: usize = 300;
 /// Console observations in this interval ending at a console or terminal window observation are candidates.
 const CONSOLE_LOOKBACK: u64 = 10 * TICKS_PER_SEC;
@@ -93,11 +100,12 @@ struct Log {
 }
 
 impl Log {
-    /// Appends a line to `name` (.jsonl), first rolling it to `name.1` when it is over `roll` bytes.
-    fn write(&mut self, name: &str, roll: u64, line: &str) {
+    /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
+    /// `name.<keep>` (replacing it), and so on down, then `name` to `name.1`.
+    fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) {
         let path = self.dir.join(name);
         if fs::metadata(&path).is_ok_and(|m| m.len() > roll) {
-            let _ = fs::rename(&path, self.dir.join(format!("{name}.1")));
+            roll_files(&self.dir, name, keep);
         }
         let res = OpenOptions::new()
             .create(true)
@@ -109,6 +117,28 @@ impl Log {
             self.last_error = Some(format!("{}: {e}", path.display()));
         }
     }
+}
+
+/// Shifts `name.1`..`name.<keep-1>` up by one (the oldest replaced) and moves `name` to `name.1`.
+fn roll_files(dir: &Path, name: &str, keep: u32) {
+    for k in (1..keep.max(1)).rev() {
+        let from = dir.join(format!("{name}.{k}"));
+        if from.exists() {
+            let to = dir.join(format!("{name}.{}", k + 1));
+            let _ = fs::remove_file(&to);
+            let _ = fs::rename(&from, &to);
+        }
+    }
+    let first = dir.join(format!("{name}.1"));
+    let _ = fs::remove_file(&first);
+    let _ = fs::rename(dir.join(name), &first);
+}
+
+/// The window record's console list: the `limit` candidates observed nearest to the window, oldest first, and how
+/// many candidates were left out.
+fn nearest<T>(candidates: Vec<T>, limit: usize) -> (Vec<T>, usize) {
+    let omitted = candidates.len().saturating_sub(limit);
+    (candidates.into_iter().skip(omitted).collect(), omitted)
 }
 
 fn now() -> u64 {
@@ -190,7 +220,7 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
         let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
         log.consoles += 1;
         if let Some(line) = line {
-            log.write("consoles.jsonl", CONSOLE_ROLL_BYTES, &line);
+            log.write("consoles.jsonl", CONSOLE_ROLL_BYTES, 1, &line);
         }
     }
 }
@@ -304,10 +334,16 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
     let consoleish =
         CONSOLE_CLASSES.contains(&class.as_str()) || TERMINAL_IMAGES.contains(&image.as_str());
     let title = consoleish.then(|| text(hwnd, false));
-    let consoles = if consoleish {
+    let (consoles, omitted) = if consoleish {
         let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter()
+        let mut candidates: Vec<_> = list
+            .iter()
             .filter(|c| in_console_lookback(c.0, c.1.start, t))
+            .collect();
+        candidates.sort_by_key(|c| c.0);
+        let (kept, omitted) = nearest(candidates, WINDOW_CONSOLES);
+        let kept = kept
+            .into_iter()
             .map(|(at, host, client)| {
                 format!(
                     "{{\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
@@ -323,13 +359,14 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
                         .join(",")
                 )
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (kept, omitted)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     drop(table);
     let line = format!(
-        "{{\"kind\":\"window\",\"at\":{},\"hwnd\":\"{:#x}\",\"class\":{},\"title\":{},\"rect\":[{},{},{},{}],\"style\":\"{:#x}\",\"exstyle\":\"{:#x}\",\"owner\":{},\"chain\":[{}],\"consoles\":[{}]}}",
+        "{{\"kind\":\"window\",\"at\":{},\"hwnd\":\"{:#x}\",\"class\":{},\"title\":{},\"rect\":[{},{},{},{}],\"style\":\"{:#x}\",\"exstyle\":\"{:#x}\",\"owner\":{},\"chain\":[{}],\"consoles\":[{}],\"consoles_omitted\":{}}}",
         js(&iso(t)),
         hwnd as usize,
         js(&class),
@@ -344,11 +381,12 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
             .as_ref()
             .map_or_else(|| format!("{{\"pid\":{pid},\"unknown\":true}}"), Proc::json),
         chain.join(","),
-        consoles.join(",")
+        consoles.join(","),
+        omitted
     );
     let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
     log.windows += 1;
-    log.write("windows.jsonl", ROLL_BYTES, &line);
+    log.write("windows.jsonl", ROLL_BYTES, WINDOW_GENERATIONS, &line);
 }
 
 struct Costs {
@@ -494,9 +532,13 @@ fn recent_from(
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
     let since = iso(at.saturating_sub(span));
     let mut n = 0;
-    let mut files = vec!["windows.jsonl.1", "windows.jsonl"];
+    let mut files: Vec<String> = (1..=WINDOW_GENERATIONS)
+        .rev()
+        .map(|k| format!("windows.jsonl.{k}"))
+        .collect();
+    files.push("windows.jsonl".into());
     if consoles {
-        files.extend(["consoles.jsonl.1", "consoles.jsonl"]);
+        files.extend(["consoles.jsonl.1".into(), "consoles.jsonl".into()]);
     }
     for name in files {
         let Ok(body) = fs::read_to_string(dir.join(name)) else {
@@ -562,6 +604,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_record_keeps_the_nearest_consoles_and_counts_the_rest() {
+        assert_eq!(nearest((1..=20).collect(), 16), ((5..=20).collect(), 4));
+        assert_eq!(nearest(vec![1, 2], 16), (vec![1, 2], 0));
+        assert_eq!(nearest(Vec::<u8>::new(), 16), (vec![], 0));
+    }
+
+    #[test]
+    fn rolling_keeps_the_newest_generations_and_drops_the_oldest() {
+        let dir = std::env::temp_dir().join(format!("winwatch-roll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let read = |n: &str| fs::read_to_string(dir.join(n)).ok();
+        for round in 1..=6 {
+            fs::write(dir.join("w.jsonl"), format!("{round}")).unwrap();
+            roll_files(&dir, "w.jsonl", 4);
+        }
+        assert_eq!(read("w.jsonl"), None);
+        assert_eq!(read("w.jsonl.1").as_deref(), Some("6"));
+        assert_eq!(read("w.jsonl.4").as_deref(), Some("3"));
+        assert_eq!(read("w.jsonl.5"), None);
+        fs::write(dir.join("c.jsonl"), "a").unwrap();
+        roll_files(&dir, "c.jsonl", 1);
+        fs::write(dir.join("c.jsonl"), "b").unwrap();
+        roll_files(&dir, "c.jsonl", 1);
+        assert_eq!(read("c.jsonl.1").as_deref(), Some("b"));
+        assert_eq!(read("c.jsonl.2"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recent_reads_owned_records_for_ordinary_boundary_and_oversized_requests() {
