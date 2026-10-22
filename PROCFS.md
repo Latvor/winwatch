@@ -3,7 +3,8 @@
 `procfs_census.py` is a finite, read-only companion to winwatch's Windows process census. It runs with Python 3.10+
 and the standard library in the Linux environment to measure. It starts no subprocess and reads no command line,
 environment, account configuration or resident record. It enumerates process directories and reads only their
-`stat`, `status` and executable link, plus the kernel boot ID and the collector's PID namespace link.
+`stat`, `status` and executable link, plus the kernel boot ID and the collector's PID namespace link. An explicit
+option below also reads the selected processes' aggregate page accounting.
 
 ```
 python3 -B procfs_census.py --image codex --json
@@ -35,6 +36,48 @@ fields do not establish Windows private committed bytes. Missing, duplicated, ma
 memory stays null; a measured zero remains zero. The kernel documents these fields and their accounting limits in
 `Documentation/filesystems/proc.rst`.
 
+## Proportional and private resident memory
+
+```
+python3 -B procfs_census.py --image codex --smaps-rollup --json
+```
+
+`--smaps-rollup` adds `resident_detail_source: smaps_rollup` and each selected row's `resident_detail` object.
+It reads only selected processes' `smaps_rollup`, not each enumerated process or individual mapping files.
+The default command's read set and output stay unchanged. No privileged fallback, attachment, page modification,
+or file-mapping name is read or emitted.
+
+Detail fields, in bytes converted from binary kB:
+
+| Field | Meaning |
+| --- | --- |
+| `rss_bytes` | Resident pages from aggregate mapping accounting; distinct from the outer approximate status RSS. |
+| `pss_bytes` | Proportional resident share: a shared page is divided among its users by the kernel. |
+| `private_resident_bytes` | Sum of the aggregate `Private_Clean` and `Private_Dirty` fields. |
+| `private_hugetlb_bytes` | Private hugetlbfs pages, separately reported because the kernel excludes them from those private fields, RSS and PSS. |
+| `swap_bytes` | Kernel aggregate Swap; for shared-memory mappings this can include underlying shared-object swap. |
+| `swap_pss_bytes` | Proportional swap share; it excludes the underlying shared-object component described for Swap. |
+
+PSS is an accounting share, not extra memory to add to RSS. Private resident memory is neither virtual size nor
+Windows private committed bytes; the outer `private_committed_bytes` stays null. Swap is not resident RAM.
+These fields do not include all kernel, VM or page-cache overhead and do not prove savings from an optimization.
+Kernel accounting is sampled and cannot make a multi-process query atomic. The field definitions come from
+Linux's `Documentation/filesystems/proc.rst`; kernels without readable aggregate accounting retain unknowns.
+
+Selection uses the initial process sweep. Each selected observed process is sampled again with status and
+aggregate accounting inside the same stat/executable recheck. The new PID, birth tick, parent and selected image
+must also match the initial selection before those samples replace the row. A mismatch discards all new detail
+and keeps the earlier dated row; it never attaches a new generation's memory to an old selection. An initially
+unavailable generation is not eligible for a detail read. Parent links retain the initial sweep's candidate basis.
+
+`resident_detail.sampled_at` dates the checked attempt. Its `state` is `observed` when every represented metric is
+known, `partial` when a valid aggregate has missing/invalid individual metrics, `unavailable` when it cannot be
+read/rechecked, `invalid` for a malformed/oversized aggregate, or `changed`/`exited` after a failed identity check.
+Missing, duplicate, malformed, overflowing and unreadable metrics remain null; zero remains a measured zero.
+Private resident memory requires both of its components and a representable sum. Each aggregate is limited to
+64 KiB and remains under the same selected-row and cooperative query budget. A kernel read may itself overrun
+that cooperative clock, so an invoking owner can impose its own finite process deadline.
+
 Process identity, parent and name are read again after the memory read. A changed generation, parent or executable
 link, failed recheck or observed exit discards the memory reading. Parent links may expand selection only if both
 processes were observed and parent birth is no later than child birth. Missing parents, unknown metadata, newer
@@ -54,9 +97,11 @@ exit 0; acquisition failure exits 1 without a success document; invalid options 
 Set `PROCFS_TEST_ROOT` to an owned fixture directory and run:
 
 ```
-python3 -B -m unittest discover -s tests -p test_procfs_census.py -v
+python3 -B -m unittest discover -s tests -p 'test_procfs*.py' -v
 ```
 
 Authored fixtures run on Windows and Linux. Linux additionally checks a real owned parent and child, waits for that
-child to finish and verifies its current generation, memory and parent link. No test launches or restarts WSL.
+child to finish and verifies its current generation, memory and parent link, plus its own process's proportional
+and private resident memory. Authored aggregate fixtures check units, missing/zero/duplicate/overflow values,
+selected-only acquisition and cross-read generation/executable refusal. No test launches or restarts WSL.
 The Windows recorder and its existing Rust tests retain their own commands and implementation.

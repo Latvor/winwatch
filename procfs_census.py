@@ -20,6 +20,13 @@ MEMORY_FIELDS = {
     "VmRSS": "rss_bytes", "VmSize": "virtual_bytes", "RssAnon": "rss_anon_bytes",
     "RssFile": "rss_file_bytes", "RssShmem": "rss_shmem_bytes",
 }
+ROLLUP_FIELDS = {
+    "Rss": "rss_bytes", "Pss": "pss_bytes", "Private_Clean": "private_clean_bytes",
+    "Private_Dirty": "private_dirty_bytes", "Private_Hugetlb": "private_hugetlb_bytes",
+    "Swap": "swap_bytes", "SwapPss": "swap_pss_bytes",
+}
+DETAIL_FIELDS = ["rss_bytes", "pss_bytes", "private_resident_bytes", "private_hugetlb_bytes",
+                 "swap_bytes", "swap_pss_bytes"]
 
 
 def stamp():
@@ -70,6 +77,33 @@ def parse_status(text, pid):
     return out
 
 
+def parse_rollup(text):
+    lines = text.splitlines()
+    if not lines or not re.fullmatch(r"[0-9a-fA-F]+-[0-9a-fA-F]+\s+[-rwxps]+\s+"
+                                     r"[0-9a-fA-F]+\s+[0-9a-fA-F]+:[0-9a-fA-F]+\s+"
+                                     r"[0-9]+\s+\[rollup\]", lines[0].strip()):
+        raise ValueError("not a smaps aggregate")
+    values = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if sep and name in ROLLUP_FIELDS:
+            values.setdefault(name, []).append(value.strip())
+    out = {}
+    for key, name in ROLLUP_FIELDS.items():
+        found = values.get(key, [])
+        match = re.fullmatch(r"([0-9]+)\s+kB", found[0]) if len(found) == 1 else None
+        size = int(match[1]) * 1024 if match else None
+        out[name] = size if size is not None and size <= 2**64 - 1 else None
+    private = [out.pop("private_clean_bytes"), out.pop("private_dirty_bytes")]
+    total = sum(private) if all(value is not None for value in private) else None
+    out["private_resident_bytes"] = total if total is not None and total <= 2**64 - 1 else None
+    return out
+
+
+def empty_detail(state):
+    return {"state": state, "sampled_at": stamp(), **{name: None for name in DETAIL_FIELDS}}
+
+
 def executable(root):
     try:
         return os.readlink(root / "exe")
@@ -94,10 +128,12 @@ def stable(before, after, old_link, new_link):
     )
 
 
-def read_process(root, pid):
+def read_process(root, pid, smaps_rollup=False):
     row = {"pid": pid, "parent_pid": None, "start_ticks": None, "state": "unavailable",
            "sampled_at": None, "private_committed_bytes": None,
            **{name: None for name in MEMORY_FIELDS.values()}}
+    if smaps_rollup:
+        row["resident_detail"] = empty_detail("unavailable")
     path = root / str(pid)
     before = None
     try:
@@ -113,10 +149,21 @@ def read_process(root, pid):
             memory = parse_status(read_text(path / "status", 65_536), pid)
         except (OSError, ValueError, UnicodeError):
             pass
+        detail = empty_detail("unavailable") if smaps_rollup else None
+        if smaps_rollup:
+            try:
+                parsed = parse_rollup(read_text(path / "smaps_rollup", 65_536))
+                detail.update(parsed, state="observed" if all(v is not None for v in parsed.values()) else "partial")
+            except OSError:
+                pass
+            except (ValueError, UnicodeError):
+                detail["state"] = "invalid"
         try:
             after = parse_stat(read_text(path / "stat", 16_384), pid)
             if stable(before, after, link, executable(path)):
                 row.update(state="observed", **memory)
+                if smaps_rollup:
+                    row["resident_detail"] = detail
             elif after["state"] in "ZXx":
                 row["state"] = "exited"
             else:
@@ -124,6 +171,10 @@ def read_process(root, pid):
         except (OSError, ValueError, UnicodeError):
             pass
     row["sampled_at"] = stamp()
+    if smaps_rollup:
+        if row["state"] != "observed":
+            row["resident_detail"] = empty_detail(row["state"])
+        row["resident_detail"]["sampled_at"] = row["sampled_at"]
     return row
 
 
@@ -182,7 +233,7 @@ def select(rows, image, limit=MAX_SELECTED):
             for pid in sorted(seen)], len(roots)
 
 
-def collect(root, image, source="configured-root"):
+def collect(root, image, source="configured-root", smaps_rollup=False):
     started_at, deadline = stamp(), time.monotonic() + QUERY_SECONDS
     boot_id = str(uuid.UUID(read_text(root / "sys/kernel/random/boot_id", 128).strip()))
     try:
@@ -207,9 +258,24 @@ def collect(root, image, source="configured-root"):
             raise ValueError("process reads exceeded their query budget")
         rows[pid] = read_process(root, pid)
     processes, roots = select(rows, image)
+    if smaps_rollup:
+        for row in processes:
+            if time.monotonic() > deadline:
+                raise ValueError("resident detail exceeded its query budget")
+            row["resident_detail"] = empty_detail("unavailable")
+            if row["state"] != "observed":
+                continue
+            current = read_process(root, row["pid"], smaps_rollup=True)
+            if (current["state"] == "observed" and all(current[k] == row[k] for k in
+                    ["pid", "parent_pid", "start_ticks", "image", "image_source"])):
+                row.update(current)
+            else:
+                state = current["state"] if current["state"] != "observed" else "changed"
+                row["resident_detail"] = empty_detail(state)
     if time.monotonic() > deadline:
         raise ValueError("process census exceeded its query budget")
     return {"schema": "winwatch.procfs-census/v1", "platform": "linux-procfs", "source": source,
+            **({"resident_detail_source": "smaps_rollup"} if smaps_rollup else {}),
             "started_at": started_at, "finished_at": stamp(), "boot_id": boot_id,
             "pid_namespace": pid_namespace,
             "collector_pid": os.getpid(), "image_filter": image, "enumerated": len(rows),
@@ -223,8 +289,10 @@ def main(argv=None):
     parser.add_argument("--image", required=True, help="exact executable basename, case sensitive")
     parser.add_argument("--proc-root", type=Path, help="explicit procfs root, labelled configured-root")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--smaps-rollup", action="store_true",
+                        help="read selected processes' proportional/private resident memory")
     argv = sys.argv[1:] if argv is None else argv
-    for flag in ["--image", "--proc-root", "--json"]:
+    for flag in ["--image", "--proc-root", "--json", "--smaps-rollup"]:
         if sum(arg == flag or arg.startswith(flag + "=") for arg in argv) > 1:
             parser.error(f"duplicate {flag}")
     args = parser.parse_args(argv)
@@ -235,7 +303,7 @@ def main(argv=None):
         parser.error("live collection requires Linux; an explicit --proc-root labels a fixture/root reading")
     try:
         report = collect(args.proc_root or Path("/proc"), args.image,
-                         "configured-root" if args.proc_root is not None else "live-procfs")
+                         "configured-root" if args.proc_root is not None else "live-procfs", args.smaps_rollup)
     except (OSError, ValueError, UnicodeError) as error:
         print(f"procfs census unavailable: {error}", file=sys.stderr)
         return 1
@@ -244,11 +312,16 @@ def main(argv=None):
     else:
         print(f"Procfs {report['started_at']} .. {report['finished_at']}; "
               f"{report['selected_roots']} image matches, {len(report['processes'])} selected rows")
-        print("PID\tPARENT\tSTART TICKS\tRSS BYTES\tVIRTUAL BYTES\tPARENT LINK\tIMAGE")
+        print("PID\tPARENT\tSTART TICKS\tRSS BYTES\tVIRTUAL BYTES\tPARENT LINK\tIMAGE" +
+              ("\tDETAIL STATE\tPSS BYTES\tPRIVATE RESIDENT BYTES" if args.smaps_rollup else ""))
         for row in report["processes"]:
             columns = [str(row[key]) for key in ["pid", "parent_pid", "start_ticks", "rss_bytes",
                                                 "virtual_bytes", "parent_link"]]
-            print("\t".join(columns + [json.dumps(row["image"], ensure_ascii=True)]))
+            columns.append(json.dumps(row["image"], ensure_ascii=True))
+            if args.smaps_rollup:
+                columns.extend(str(row["resident_detail"][key]) for key in
+                               ["state", "pss_bytes", "private_resident_bytes"])
+            print("\t".join(columns))
     return 0
 
 
