@@ -50,6 +50,9 @@ The command creates no children, changes no target process, and requires no resi
 
 ## Records
 
+For a Linux or already-running WSL environment, [PROCFS.md](PROCFS.md) describes the finite standard-library-only
+`procfs_census.py` companion. It reports Linux memory semantics separately and does not select or start WSL.
+
 The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user's profile. All records are JSON lines.
 
 - `windows.jsonl` (rolled at 8 MiB to `windows.jsonl.1`). Attempts a `window` record for eligible visible top-level window events received by the hook. Menus, tooltips, shadows and input helpers are left out, and so is the same window shown again within 2 s. Each record carries:
