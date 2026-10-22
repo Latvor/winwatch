@@ -1,0 +1,152 @@
+//! Finite process census encounters with an owned windowless child.
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Owned(Child);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn query(args: &[&str]) -> std::process::Output {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "census-no-records-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    assert!(!home.exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_winwatch"))
+        .args(args)
+        .env("WINWATCH_HOME", &home)
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(!home.exists(), "finite census created resident files");
+    output
+}
+
+#[test]
+fn owned_process_generations_have_memory_and_current_descendants() {
+    let exe = std::env::current_exe().unwrap();
+    let root = std::env::temp_dir().join(format!("census-owned-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let ready = root.join("ready");
+    let child_exe = root.join("authored-census-child.exe");
+    std::fs::copy(&exe, &child_exe).unwrap();
+    let mut child = Owned(
+        Command::new(&child_exe)
+            .args(["--ignored", "--exact", "child_fixture"])
+            .env("CENSUS_FIXTURE_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0200)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "owned child did not become ready"
+        );
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "owned child exited early"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = query(&[
+        "processes",
+        "--image",
+        exe.file_name().unwrap().to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("\"schema\":\"winwatch.process-census/v1\""),
+        "{text}"
+    );
+    let row = |pid| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(&format!("{{\"pid\":{pid},")))
+            .unwrap()
+    };
+    for pid in [std::process::id(), child.0.id()] {
+        let observed = row(pid);
+        assert!(!observed.contains("\"start\":null"), "{observed}");
+        assert!(observed.contains("\"state\":\"observed\""), "{observed}");
+        assert!(
+            !observed.contains("\"working_set_bytes\":null"),
+            "{observed}"
+        );
+        assert!(!observed.contains("\"private_bytes\":null"), "{observed}");
+        assert!(!observed.contains("\"cmdline\""), "{observed}");
+    }
+    assert!(row(child.0.id()).contains(&format!("\"parent_pid\":{}", std::process::id())));
+    assert!(row(child.0.id()).contains("\"parent_link\":\"birth-compatible\""));
+    assert!(row(child.0.id()).contains("\"image\":\"authored-census-child.exe\""));
+    assert!(row(child.0.id()).contains("\"selected_root\":false"));
+    child.0.stdin.take();
+    assert!(child.0.wait().unwrap().success());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn empty_selection_is_a_dated_empty_reading_without_resident_files() {
+    let output = query(&[
+        "processes",
+        "--image",
+        "authored-absent-census-image.exe",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("\"processes\":[]"), "{text}");
+    assert!(text.contains("\"wsl\":\"not-read\""), "{text}");
+    assert!(text.contains("\"started_at\":"), "{text}");
+    assert!(text.contains("\"finished_at\":"), "{text}");
+}
+
+#[test]
+fn malformed_selectors_refuse_before_a_successful_reading() {
+    for args in [
+        vec!["processes"],
+        vec!["processes", "--json"],
+        vec!["processes", "--image"],
+        vec!["processes", "--image", ""],
+        vec!["processes", "--image", "../a.exe"],
+        vec!["processes", "--image", "a.exe", "--image", "b.exe"],
+        vec!["processes", "--image", "a.exe", "--other"],
+    ] {
+        let output = query(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("process-census/v1"));
+    }
+}
+
+#[test]
+#[ignore = "owned helper, explicitly started and waited by its parent"]
+fn child_fixture() {
+    let path = std::env::var_os("CENSUS_FIXTURE_READY").expect("owned fixture selector");
+    assert!(Path::new(&path).is_absolute());
+    std::fs::write(path, b"ready").unwrap();
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+}

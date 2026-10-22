@@ -30,6 +30,7 @@
 //! by a toolhelp snapshot every FILL_S, without a command line. Window events cover the resident's interactive desktop;
 //! accessible process enumeration can extend beyond it.
 
+mod census;
 mod ffi;
 mod procs;
 mod record;
@@ -573,8 +574,7 @@ fn status() -> i32 {
     }
 }
 
-const USAGE: &str =
-    "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status";
+const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status | processes --image NAME [--json]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -593,6 +593,7 @@ fn main() {
         ),
         Some("recent") => recent(value("--minutes", 60), flag("--consoles")),
         Some("status") => status(),
+        Some("processes") => census::run(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
             2
@@ -794,6 +795,7 @@ mod tests {
             ppid: Some(128596),
             path: Some("owned/native_test.exe".into()),
             cmdline: Some("native_test safe_control".into()),
+            ..Info::default()
         }
     }
 
