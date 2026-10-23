@@ -100,38 +100,45 @@ struct Log {
 }
 
 impl Log {
+    fn error(&mut self, path: &Path, error: &std::io::Error) {
+        self.errors += 1;
+        self.last_error = Some(format!("{}: {error}", path.display()));
+    }
+
     /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
     /// `name.<keep>` (replacing it), and so on down, then `name` to `name.1`.
     fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) {
         let path = self.dir.join(name);
-        if fs::metadata(&path).is_ok_and(|m| m.len() > roll) {
-            roll_files(&self.dir, name, keep);
-        }
-        let res = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+        let res = (|| {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.len() > roll => roll_files(&self.dir, name, keep)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?
+                .write_all(format!("{line}\n").as_bytes())
+        })();
         if let Err(e) = res {
-            self.errors += 1;
-            self.last_error = Some(format!("{}: {e}", path.display()));
+            self.error(&path, &e);
         }
     }
 }
 
 /// Shifts `name.1`..`name.<keep-1>` up by one (the oldest replaced) and moves `name` to `name.1`.
-fn roll_files(dir: &Path, name: &str, keep: u32) {
+fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<()> {
     for k in (1..keep.max(1)).rev() {
         let from = dir.join(format!("{name}.{k}"));
-        if from.exists() {
+        if from.try_exists()? {
             let to = dir.join(format!("{name}.{}", k + 1));
-            let _ = fs::remove_file(&to);
-            let _ = fs::rename(&from, &to);
+            fs::rename(&from, &to)?;
         }
     }
     let first = dir.join(format!("{name}.1"));
-    let _ = fs::remove_file(&first);
-    let _ = fs::rename(dir.join(name), &first);
+    fs::rename(dir.join(name), &first)
 }
 
 /// The window record's console list: the `limit` candidates observed nearest to the window, oldest first, and how
@@ -422,8 +429,16 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
     );
     drop(log);
     let tmp = dir.join("state.json.tmp");
-    if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, dir.join("state.json"));
+    let path = dir.join("state.json");
+    let result = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path));
+    if let Err(error) = result {
+        let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.error(&path, &error);
+        if let Err(cleanup) = fs::remove_file(&tmp)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            log.error(&tmp, &cleanup);
+        }
     }
 }
 
@@ -605,6 +620,87 @@ fn main() {
 mod tests {
     use super::*;
 
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("recording-{name}-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn log(&self) -> Log {
+            Log {
+                dir: self.0.clone(),
+                windows: 0,
+                consoles: 0,
+                errors: 0,
+                last_error: None,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn recording_reports_rotation_failure_and_preserves_the_previous_archive() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new("rotation-error");
+        let source = fixture.0.join("windows.jsonl");
+        let archive = fixture.0.join("windows.jsonl.1");
+        fs::write(&source, "current record\n").unwrap();
+        fs::write(&archive, "retained archive\n").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&source)
+            .unwrap();
+        let mut log = fixture.log();
+        log.write("windows.jsonl", 1, 1, "new record");
+        assert!(
+            log.errors > 0,
+            "failed rotation must reach the heartbeat error state"
+        );
+        assert_eq!(fs::read_to_string(&archive).unwrap(), "retained archive\n");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "current record\n");
+        drop(held);
+    }
+
+    #[test]
+    fn recording_reports_heartbeat_failure_and_cleans_its_temporary_file() {
+        let fixture = Fixture::new("heartbeat-error");
+        fs::create_dir(fixture.0.join("state.json")).unwrap();
+        let shared = Shared {
+            table: Mutex::new(Table::default()),
+            consoles: Mutex::new(VecDeque::new()),
+            shown: Mutex::new(HashMap::new()),
+            log: Mutex::new(fixture.log()),
+            log_consoles: false,
+            me: std::process::id(),
+        };
+        heartbeat(
+            &shared,
+            &fixture.0,
+            now(),
+            &Costs {
+                polls: 0,
+                poll_us: 0,
+                fills: 0,
+                fill_us: 0,
+            },
+        );
+        let log = shared.log.lock().unwrap();
+        assert_eq!(log.errors, 1, "failed heartbeat rename must be reported");
+        assert!(log.last_error.as_deref().unwrap().contains("state.json"));
+        assert!(!fixture.0.join("state.json.tmp").exists());
+    }
+
     #[test]
     fn a_window_record_keeps_the_nearest_consoles_and_counts_the_rest() {
         assert_eq!(nearest((1..=20).collect(), 16), ((5..=20).collect(), 4));
@@ -620,16 +716,16 @@ mod tests {
         let read = |n: &str| fs::read_to_string(dir.join(n)).ok();
         for round in 1..=6 {
             fs::write(dir.join("w.jsonl"), format!("{round}")).unwrap();
-            roll_files(&dir, "w.jsonl", 4);
+            roll_files(&dir, "w.jsonl", 4).unwrap();
         }
         assert_eq!(read("w.jsonl"), None);
         assert_eq!(read("w.jsonl.1").as_deref(), Some("6"));
         assert_eq!(read("w.jsonl.4").as_deref(), Some("3"));
         assert_eq!(read("w.jsonl.5"), None);
         fs::write(dir.join("c.jsonl"), "a").unwrap();
-        roll_files(&dir, "c.jsonl", 1);
+        roll_files(&dir, "c.jsonl", 1).unwrap();
         fs::write(dir.join("c.jsonl"), "b").unwrap();
-        roll_files(&dir, "c.jsonl", 1);
+        roll_files(&dir, "c.jsonl", 1).unwrap();
         assert_eq!(read("c.jsonl.1").as_deref(), Some("b"));
         assert_eq!(read("c.jsonl.2"), None);
         let _ = fs::remove_dir_all(&dir);
