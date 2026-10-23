@@ -10,8 +10,48 @@ Diagnostic observations of windows shown on the resident's desktop and console h
   - With `--consoles`, the polling path also attempts separate console-host records.
 - `winwatch recent [--minutes N] [--consoles]` prints retained records from the last N minutes (default 60): windows, plus console hosts with `--consoles`. Durations too large for the tick count saturate instead of wrapping into a shorter interval. File availability and retention still limit the result.
 - `winwatch status` prints the heartbeat.
+- `winwatch processes --image NAME [--json]` makes one fresh, read-only Windows process census for an exact image
+  basename (ASCII case insensitive) and its observed current descendants. It does not start the resident or read or
+  write its record folder. For example, `winwatch processes --image codex.exe --json` reports individual process
+  generations and memory measurements without querying command lines.
+
+### Reading a process census
+
+The JSON schema is `winwatch.process-census/v1`. `started_at`, `finished_at` and each row's `sampled_at` are UTC;
+`collector_pid` identifies the observer. `enumerated`, `identity_unavailable` and `memory_unavailable` count the entire
+Windows snapshot, before selection. `selected_roots` counts exact image matches; `processes` is the unique union of
+those roots and their eligible descendants, ordered by PID. Nested matching roots do not duplicate a row.
+
+Each row has a PID and creation FILETIME string (`start`, null when unreadable), parent PID and source, image and
+source, image path when available, state, root-selection flag, sample time, `working_set_bytes` and `private_bytes`.
+Working set includes shared resident pages; private bytes are private committed memory, which need not be resident.
+Do not add working sets and interpret the sum as distinct physical RAM. Memory and identity come from the same
+process handle, with a live-generation check before and after the memory query. Failed or exited samples have null
+memory, rather than zero. A successful zero remains zero. `observed` describes those checks at collection time,
+not a guarantee that the process is still running when the output is read.
+
+`image_source: handle` identifies the image read through that handle. A process whose image cannot be queried may
+match by its snapshot name (`image_source: snapshot`); that name is not verified against a process generation.
+`parent_source: snapshot` is also a fallback and cannot expand the descendant selection. Only handle-read parent
+PIDs with observed creation times on both ends and parent birth no later than child birth get a `birth-compatible`
+link. Missing metadata, newer parents, self-links and cycles terminate that chain. Equal birth times alone cannot
+establish causation; even compatible ancestry does not identify the account, quota pool or work that requested it.
+
+Collection is not atomic. Short-lived processes and children born after enumeration can be absent; exited parents
+are not reconstructed from the resident's history. This measures current observed descendants, not every process a
+root has ever launched. `wsl: not-read` makes the Windows boundary explicit. No WSL command, restart or account probe
+is performed. A successful empty selection is a dated empty reading, not evidence that enumeration failed.
+
+The command refuses malformed selectors (exit 2), failed/incomplete enumeration, more than 65,536 enumerated rows,
+more than 4,096 selected rows, or a 10-second query budget exceeded between OS calls (exit 1). The cooperative budget
+does not cancel an OS call already in progress. Successful readings exit 0, including empty ones. Snapshot-level
+failure produces no successful JSON document; per-process access failures remain visible in row state and counts.
+The command creates no children, changes no target process, and requires no resident installation.
 
 ## Records
+
+For a Linux or already-running WSL environment, [PROCFS.md](PROCFS.md) describes the finite standard-library-only
+`procfs_census.py` companion. It reports Linux memory semantics separately and does not select or start WSL.
 
 The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user's profile. All records are JSON lines.
 

@@ -10,6 +10,8 @@ pub type EventProc = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32,
 pub const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
 pub const TH32CS_SNAPPROCESS: u32 = 0x2;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const PROCESS_VM_READ: u32 = 0x10;
+pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const PROCESS_BASIC_INFORMATION: u32 = 0;
 pub const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -42,6 +44,21 @@ pub struct ProcessEntry32W {
 pub struct FileTime {
     pub low: u32,
     pub high: u32,
+}
+
+#[repr(C)]
+pub struct ProcessMemoryCountersEx {
+    pub cb: u32,
+    pub page_fault_count: u32,
+    pub peak_working_set_size: usize,
+    pub working_set_size: usize,
+    pub quota_peak_paged_pool_usage: usize,
+    pub quota_paged_pool_usage: usize,
+    pub quota_peak_non_paged_pool_usage: usize,
+    pub quota_non_paged_pool_usage: usize,
+    pub pagefile_usage: usize,
+    pub peak_pagefile_usage: usize,
+    pub private_usage: usize,
 }
 
 impl FileTime {
@@ -93,8 +110,14 @@ unsafe extern "system" {
     pub fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     pub fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     pub fn CloseHandle(h: Handle) -> i32;
+    pub fn GetLastError() -> u32;
     pub fn K32EnumProcesses(pids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    pub fn K32GetProcessMemoryInfo(
+        h: Handle,
+        counters: *mut ProcessMemoryCountersEx,
+        size: u32,
+    ) -> i32;
     pub fn GetProcessTimes(
         h: Handle,
         c: *mut FileTime,

@@ -74,6 +74,13 @@ pub struct Info {
     pub ppid: Option<u32>,
     pub path: Option<String>,
     pub cmdline: Option<String>,
+    pub memory: Option<Memory>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Memory {
+    pub working_set: u64,
+    pub private: u64,
 }
 
 #[derive(Default)]
@@ -263,17 +270,30 @@ pub fn pids() -> Vec<u32> {
 
 /// The processes now running by toolhelp: pid -> (parent pid, image name).
 pub fn snapshot() -> HashMap<u32, (u32, String)> {
+    snapshot_with_limit(None).unwrap_or_default()
+}
+
+/// A finite census refuses failed or oversized enumerations rather than reporting a successful empty reading.
+pub fn snapshot_checked() -> Result<HashMap<u32, (u32, String)>, String> {
+    snapshot_with_limit(Some(65_536))
+}
+
+fn snapshot_with_limit(limit: Option<usize>) -> Result<HashMap<u32, (u32, String)>, String> {
     let mut rows = HashMap::with_capacity(1024);
     // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API requires.
     unsafe {
         let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if h == INVALID_HANDLE_VALUE || h.is_null() {
-            return rows;
+            return Err(format!("process snapshot failed: {}", GetLastError()));
         }
         let mut e: ProcessEntry32W = std::mem::zeroed();
         e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut ok = Process32FirstW(h, &mut e);
         while ok != 0 {
+            if limit.is_some_and(|limit| rows.len() >= limit) {
+                CloseHandle(h);
+                return Err("process snapshot exceeds the row limit".into());
+            }
             let n = e
                 .sz_exe_file
                 .iter()
@@ -288,21 +308,41 @@ pub fn snapshot() -> HashMap<u32, (u32, String)> {
             );
             ok = Process32NextW(h, &mut e);
         }
+        let error = GetLastError();
         CloseHandle(h);
+        if limit.is_some() && error != ERROR_NO_MORE_FILES {
+            return Err(format!("process enumeration failed: {error}"));
+        }
     }
-    rows
+    Ok(rows)
 }
 
 /// A running process's creation time, parent, image path and command line, as far as limited access allows.
 pub fn read_process(pid: u32) -> Info {
+    read_process_with(pid, false)
+}
+
+/// Identity and memory from one handle, without querying the command line or using the resident's cache.
+pub fn read_census_process(pid: u32) -> Info {
+    read_process_with(pid, true)
+}
+
+fn read_process_with(pid: u32, census: bool) -> Info {
     // SAFETY: the handle is checked and closed; buffers are sized as passed.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | if census { PROCESS_VM_READ } else { 0 },
+            0,
+            pid,
+        );
+        if h.is_null() && census {
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        }
         if h.is_null() {
             return Info::default();
         }
         let (mut c, mut e, mut k, mut u) = Default::default();
-        let (start, exit) = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+        let (start, mut exit) = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
             (c.ticks(), Some(e.ticks()))
         } else {
             (0, None)
@@ -320,7 +360,31 @@ pub fn read_process(pid: u32) -> Info {
         let mut len = buf.len() as u32;
         let path = (QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0)
             .then(|| String::from_utf16_lossy(&buf[..len as usize]));
-        let cmdline = command_line(h).map(|s| redact(&s));
+        let cmdline = if census {
+            None
+        } else {
+            command_line(h).map(|s| redact(&s))
+        };
+        let memory = if census {
+            let mut counters: ProcessMemoryCountersEx = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+            let sampled = K32GetProcessMemoryInfo(h, &mut counters, counters.cb) != 0;
+            let rechecked = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+            let stable = census_identity(start, exit, rechecked.then_some((c.ticks(), e.ticks())));
+            exit = if stable {
+                Some(0)
+            } else if rechecked {
+                Some(e.ticks()).filter(|&x| x != 0)
+            } else {
+                None
+            };
+            (stable && sampled).then_some(Memory {
+                working_set: counters.working_set_size as u64,
+                private: counters.private_usage as u64,
+            })
+        } else {
+            None
+        };
         CloseHandle(h);
         Info {
             start,
@@ -328,8 +392,13 @@ pub fn read_process(pid: u32) -> Info {
             ppid,
             path,
             cmdline,
+            memory,
         }
     }
+}
+
+fn census_identity(start: u64, exit: Option<u64>, after: Option<(u64, u64)>) -> bool {
+    start != 0 && exit == Some(0) && after == Some((start, 0))
 }
 
 /// The command line of the process behind `h` (ProcessCommandLineInformation).
@@ -373,6 +442,25 @@ unsafe fn command_line(h: Handle) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn census_memory_requires_one_live_generation_before_and_after_the_read() {
+        assert!(census_identity(10, Some(0), Some((10, 0))));
+        for (start, exit, after) in [
+            (0, Some(0), Some((0, 0))),
+            (10, None, Some((10, 0))),
+            (10, Some(15), Some((10, 15))),
+            (10, Some(0), None),
+            (10, Some(0), Some((10, 15))),
+            (10, Some(0), Some((20, 0))),
+        ] {
+            assert!(!census_identity(start, exit, after));
+        }
+        assert_eq!(
+            std::mem::size_of::<ProcessMemoryCountersEx>(),
+            8 + 9 * std::mem::size_of::<usize>()
+        );
+    }
 
     fn named(r: &[(u32, u32, &str)]) -> HashMap<u32, (u32, String)> {
         r.iter().map(|&(a, b, c)| (a, (b, c.to_string()))).collect()
@@ -440,6 +528,7 @@ mod tests {
                 ppid: Some(3),
                 path: Some("C:\\Windows\\System32\\tar.exe".into()),
                 cmdline: Some("tar -xf a".into()),
+                ..Info::default()
             },
             _ => Info::default(),
         };
