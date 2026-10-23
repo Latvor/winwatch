@@ -58,7 +58,7 @@ const CONSOLE_CMDLINE: usize = 300;
 /// Console observations in this interval ending at a console or terminal window observation are candidates.
 const CONSOLE_LOOKBACK: u64 = 10 * TICKS_PER_SEC;
 /// The same window shown again within this is not recorded again.
-const REPEAT_TICKS: u64 = 2 * TICKS_PER_SEC;
+const REPEAT: Duration = Duration::from_secs(2);
 /// Window classes that are menus, tooltips, shadows and input helpers: shown constantly, never a program's window.
 const NOISE: [&str; 9] = [
     "tooltips_class32",
@@ -83,7 +83,7 @@ struct Shared {
     table: Mutex<Table>,
     /// (observed_at, host, client) for queued console observations; window selection applies its own interval.
     consoles: Mutex<VecDeque<(u64, Proc, Option<Proc>)>>,
-    shown: Mutex<HashMap<usize, u64>>,
+    shown: Mutex<HashMap<usize, ShowTime>>,
     log: Mutex<Log>,
     log_consoles: bool,
     me: u32,
@@ -238,6 +238,26 @@ fn text(hwnd: Hwnd, class: bool) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+#[derive(Clone, Copy)]
+struct ShowTime {
+    wall: u64,
+    elapsed: Instant,
+}
+
+fn record_show(shown: &mut HashMap<usize, ShowTime>, window: usize, time: ShowTime) -> bool {
+    if shown
+        .get(&window)
+        .is_some_and(|w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT)
+    {
+        return false;
+    }
+    shown.insert(window, time);
+    if shown.len() > 4096 {
+        shown.retain(|_, w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT);
+    }
+    true
+}
+
 unsafe extern "system" fn on_show(
     _hook: Handle,
     _event: u32,
@@ -268,21 +288,17 @@ unsafe extern "system" fn on_show(
     if NOISE.contains(&class.as_str()) {
         return;
     }
-    let t = now();
+    let t = ShowTime {
+        wall: now(),
+        elapsed: Instant::now(),
+    };
     {
         let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
-        if shown
-            .get(&(hwnd as usize))
-            .is_some_and(|&w| w + REPEAT_TICKS > t)
-        {
+        if !record_show(&mut shown, hwnd as usize, t) {
             return;
         }
-        shown.insert(hwnd as usize, t);
-        if shown.len() > 4096 {
-            shown.retain(|_, w| *w + REPEAT_TICKS > t);
-        }
     }
-    record_window(s, hwnd, pid, class, t);
+    record_window(s, hwnd, pid, class, t.wall);
 }
 
 /// Read the owner on every event, even when the cache has this PID. Recheck the window after the process read;
@@ -603,6 +619,41 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_windows_ignore_forward_and_backward_wall_clock_jumps() {
+        use super::*;
+        let start = Instant::now();
+        let initial = ShowTime {
+            wall: 100 * TICKS_PER_SEC,
+            elapsed: start,
+        };
+        let mut forward = HashMap::new();
+        assert!(record_show(&mut forward, 1, initial));
+        assert!(
+            !record_show(
+                &mut forward,
+                1,
+                ShowTime {
+                    wall: 1000 * TICKS_PER_SEC,
+                    elapsed: start + Duration::from_secs(1),
+                }
+            ),
+            "a wall-clock jump must not shorten the repeat interval"
+        );
+        let mut backward = HashMap::new();
+        assert!(record_show(&mut backward, 2, initial));
+        assert!(
+            record_show(
+                &mut backward,
+                2,
+                ShowTime {
+                    wall: 90 * TICKS_PER_SEC,
+                    elapsed: start + Duration::from_secs(3),
+                }
+            ),
+            "a wall-clock rollback must not suppress a later event"
+        );
+    }
     use super::*;
 
     #[test]
