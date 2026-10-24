@@ -968,7 +968,7 @@ mod tests {
         };
         let mut table = Table::default();
         if gone.is_some() {
-            table.dead.push_back(old);
+            table.remember_dead(old, Instant::now());
         } else {
             table.alive.insert(old.pid, old);
         }
@@ -1015,7 +1015,7 @@ mod tests {
             );
             assert_eq!(owner.cmdline.as_deref(), Some("native_test safe_control"));
             assert_eq!(table.alive[&70648], owner);
-            assert!(table.dead.iter().any(|p| p.image == "chrome.exe"));
+            assert!(table.dead.iter().any(|p| p.process.image == "chrome.exe"));
             assert_eq!(
                 table.chain(&owner),
                 vec!["{\"pid\":128596,\"unknown\":true}"]
@@ -1038,7 +1038,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(owner.start, info.start);
-        assert_ne!(owner.start, table.dead[0].start);
+        assert_ne!(owner.start, table.dead[0].process.start);
     }
 
     #[test]

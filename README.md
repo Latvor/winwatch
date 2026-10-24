@@ -80,6 +80,7 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 - **A record, not proof.** A chain is what winwatch saw, not proof of which process asked for a window.
 - **Processes it cannot open.** They are named by a toolhelp snapshot every 5 s, without a command line.
 - **Coverage.** Window events cover the resident's interactive desktop. Process enumeration can include processes outside that desktop where access permits.
+- **Historical process retention.** Exited process observations expire after fifteen minutes of monotonic elapsed time. UTC adjustments do not shorten or extend that cache lifetime; birth and observed-exit FILETIME values remain unchanged for historical parent matching and output.
 - **Single instance.** One instance runs at a time; it holds `winwatch.lock` in the record folder.
 
 ## Build and check

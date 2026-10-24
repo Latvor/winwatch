@@ -6,12 +6,13 @@
 //! processes that could not be opened.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::ffi::*;
-use crate::record::{TICKS_PER_SEC, js, js_opt, redact};
+use crate::record::{js, js_opt, redact};
 
-/// Exited processes are kept this long (FILETIME ticks) for parent chains.
-pub const KEEP_DEAD_TICKS: u64 = 15 * 60 * TICKS_PER_SEC;
+/// Exited processes are retained for this much elapsed time for parent chains.
+const KEEP_DEAD: Duration = Duration::from_secs(15 * 60);
 /// A chain is read at most this deep.
 pub const CHAIN_MAX: usize = 16;
 /// The console hosts: a new one is started for a console program that gets a console of its own, as its child.
@@ -83,10 +84,15 @@ pub struct Memory {
     pub private: u64,
 }
 
+pub struct Retired {
+    pub process: Proc,
+    elapsed: Instant,
+}
+
 #[derive(Default)]
 pub struct Table {
     pub alive: HashMap<u32, Proc>,
-    pub dead: VecDeque<Proc>,
+    pub dead: VecDeque<Retired>,
 }
 
 fn file_name(path: &str) -> String {
@@ -95,12 +101,24 @@ fn file_name(path: &str) -> String {
 
 impl Table {
     /// Takes in the running pids. `read` reads a pid seen for the first time; `named` gives a snapshot's parent and
-    /// image for it, when one was taken. Returns the processes new in this list, in its order.
+    /// image for it, when one was taken. `now` is recorded FILETIME, not elapsed retention age.
+    /// Returns the processes new in this list, in its order.
     pub fn update(
         &mut self,
         pids: &[u32],
         named: &HashMap<u32, (u32, String)>,
         now: u64,
+        read: &mut dyn FnMut(u32) -> Info,
+    ) -> Vec<Proc> {
+        self.update_at(pids, named, now, Instant::now(), read)
+    }
+
+    fn update_at(
+        &mut self,
+        pids: &[u32],
+        named: &HashMap<u32, (u32, String)>,
+        now: u64,
+        elapsed: Instant,
         read: &mut dyn FnMut(u32) -> Info,
     ) -> Vec<Proc> {
         let mut present = HashSet::with_capacity(pids.len());
@@ -116,7 +134,7 @@ impl Table {
                 }
                 let mut old = self.alive.remove(&pid).expect("present");
                 old.gone = Some(now);
-                self.dead.push_back(old);
+                self.remember_dead(old, elapsed);
             }
             let info = read(pid);
             let (ppid, image) = match named.get(&pid) {
@@ -150,16 +168,20 @@ impl Table {
         for pid in gone {
             let mut p = self.alive.remove(&pid).expect("listed");
             p.gone = Some(now);
-            self.dead.push_back(p);
+            self.remember_dead(p, elapsed);
         }
         while self
             .dead
             .front()
-            .is_some_and(|p| p.gone.unwrap_or(now) + KEEP_DEAD_TICKS < now)
+            .is_some_and(|p| elapsed.saturating_duration_since(p.elapsed) > KEEP_DEAD)
         {
             self.dead.pop_front();
         }
         fresh
+    }
+
+    pub(crate) fn remember_dead(&mut self, process: Proc, elapsed: Instant) {
+        self.dead.push_back(Retired { process, elapsed });
     }
 
     /// Names the live processes still unknown from a snapshot's rows. Returns how many it named.
@@ -179,6 +201,16 @@ impl Table {
     /// A fresh window-owner observation. Never borrows identity or metadata from a cached generation.
     /// Failed/unknown times, an already exited process or birth after the window observation stay unknown.
     pub fn observe_current(&mut self, pid: u32, at: u64, info: Info) -> Option<Proc> {
+        self.observe_current_at(pid, at, Instant::now(), info)
+    }
+
+    fn observe_current_at(
+        &mut self,
+        pid: u32,
+        at: u64,
+        elapsed: Instant,
+        info: Info,
+    ) -> Option<Proc> {
         if info.start == 0 || info.start > at || info.exit != Some(0) {
             return None;
         }
@@ -188,7 +220,7 @@ impl Table {
                 seen = old.seen;
             } else {
                 old.gone = Some(at);
-                self.dead.push_back(old);
+                self.remember_dead(old, elapsed);
             }
         }
         let process = Proc {
@@ -220,7 +252,11 @@ impl Table {
         if at == 0 {
             return None;
         }
-        self.dead.iter().rev().find(|p| p.pid == pid && fits(p))
+        self.dead
+            .iter()
+            .rev()
+            .map(|p| &p.process)
+            .find(|p| p.pid == pid && fits(p))
     }
 
     /// The parents of `p`, nearest first, each one that was running when its child started. Stops at an unknown
@@ -457,6 +493,7 @@ unsafe fn command_line(h: Handle) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::TICKS_PER_SEC;
 
     #[test]
     fn census_memory_requires_one_live_generation_before_and_after_the_read() {
@@ -650,14 +687,102 @@ mod tests {
     }
 
     #[test]
-    fn exited_processes_age_out() {
-        let mut t = Table::default();
-        let mut read = |_| Info::default();
-        t.update(&[9], &HashMap::new(), 1, &mut read);
-        t.update(&[], &HashMap::new(), 2, &mut read);
-        assert_eq!(t.dead.len(), 1);
-        t.update(&[], &HashMap::new(), 3 + KEEP_DEAD_TICKS, &mut read);
-        assert!(t.dead.is_empty());
+    fn wall_clock_jumps_do_not_change_history_retention() {
+        let mut table = Table::default();
+        let clock = Instant::now();
+        let wall = 10_000 * TICKS_PER_SEC;
+        let mut read = |_| Info {
+            start: 10,
+            ..Info::default()
+        };
+        table.update_at(&[9], &HashMap::new(), wall, clock, &mut read);
+        table.update_at(
+            &[],
+            &HashMap::new(),
+            wall + 1,
+            clock + Duration::from_secs(1),
+            &mut read,
+        );
+        table.update_at(
+            &[],
+            &HashMap::new(),
+            wall + 3600 * TICKS_PER_SEC,
+            clock + Duration::from_secs(2),
+            &mut read,
+        );
+        assert_eq!(
+            table.dead.len(),
+            1,
+            "a UTC adjustment is not elapsed cache age"
+        );
+        assert_eq!(
+            table.find(9, 10).unwrap().start,
+            10,
+            "unexpired historical ancestry must remain available"
+        );
+        let boundary = clock + Duration::from_secs(901);
+        table.update_at(
+            &[],
+            &HashMap::new(),
+            wall - 3600 * TICKS_PER_SEC,
+            boundary,
+            &mut read,
+        );
+        assert_eq!(
+            table.dead.len(),
+            1,
+            "the fifteen-minute boundary is inclusive"
+        );
+        table.update_at(
+            &[],
+            &HashMap::new(),
+            wall - 3600 * TICKS_PER_SEC,
+            boundary + Duration::from_nanos(1),
+            &mut read,
+        );
+        assert!(
+            table.dead.is_empty(),
+            "a UTC rollback must not extend elapsed retention"
+        );
+    }
+
+    #[test]
+    fn window_owner_retirement_uses_the_same_elapsed_expiry() {
+        let mut table = Table::default();
+        let clock = Instant::now();
+        let wall = 10_000 * TICKS_PER_SEC;
+        let mut read = |_| Info {
+            start: 10,
+            ..Info::default()
+        };
+        table.update_at(&[9], &HashMap::new(), wall, clock, &mut read);
+        let current = Info {
+            start: 20,
+            exit: Some(0),
+            ..Info::default()
+        };
+        table
+            .observe_current_at(
+                9,
+                wall + 1,
+                clock + Duration::from_secs(1),
+                current,
+            )
+            .unwrap();
+        assert_eq!(table.find(9, 10).unwrap().start, 10);
+        assert_eq!(table.find(9, 0).unwrap().start, 20);
+        table.update_at(
+            &[9],
+            &HashMap::new(),
+            wall - 3600 * TICKS_PER_SEC,
+            clock + Duration::from_secs(902),
+            &mut read,
+        );
+        assert!(
+            table.dead.is_empty(),
+            "fresh-owner replacement must use elapsed retention too"
+        );
+        assert_eq!(table.find(9, 0).unwrap().start, 20);
     }
 
     #[test]
