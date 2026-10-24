@@ -28,7 +28,7 @@ impl Options {
         let image = image
             .filter(|s| {
                 !s.is_empty()
-                    && s.len() <= 260
+                    && s.encode_utf16().count() <= 260
                     && !s.starts_with('-')
                     && !s.contains(['/', '\\', '*', '?', ':'])
                     && !s.chars().any(char::is_control)
@@ -331,6 +331,36 @@ pub fn run(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn census_unicode_selectors_use_windows_code_units() {
+        for image in [
+            format!("{}.exe", "界".repeat(90)),
+            format!("{}.exe", "😀".repeat(128)),
+        ] {
+            assert!(image.len() > 260 && image.encode_utf16().count() <= 260);
+            let options = Options::parse(&["--image".into(), image.clone(), "--json".into()]);
+            assert!(
+                options.is_ok(),
+                "a valid UTF-16 basename must not be capped by UTF-8 bytes"
+            );
+            let options = options.unwrap();
+            assert_eq!(options.image, image);
+            assert!(options.json);
+        }
+    }
+
+    #[test]
+    fn census_unicode_selectors_keep_the_260_unit_bound() {
+        for image in [
+            format!("{}.exe", "a".repeat(257)),
+            format!("{}.exe", "😀".repeat(129)),
+        ] {
+            assert!(image.encode_utf16().count() > 260);
+            assert!(Options::parse(&["--image".into(), image]).is_err());
+        }
+        assert!(Options::parse(&["--image".into(), format!("{}.exe", "a".repeat(256))]).is_ok());
+    }
     use super::*;
     use crate::procs::Memory;
 

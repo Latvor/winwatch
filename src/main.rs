@@ -35,7 +35,7 @@ use winwatch::{ffi, procs, record};
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -80,8 +80,8 @@ const TERMINAL_IMAGES: [&str; 3] = ["windowsterminal.exe", "openconsole.exe", "c
 
 struct Shared {
     table: Mutex<Table>,
-    /// (observed_at, host, client) for queued console observations; window selection applies its own interval.
-    consoles: Mutex<VecDeque<(u64, Proc, Option<Proc>)>>,
+    /// (observation clocks, host, client); elapsed age bounds retention, recorded time bounds window selection.
+    consoles: Mutex<VecDeque<(ShowTime, Proc, Option<Proc>)>>,
     shown: Mutex<HashMap<usize, ShowTime>>,
     log: Mutex<Log>,
     log_consoles: bool,
@@ -109,17 +109,32 @@ impl Log {
     fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) {
         let path = self.dir.join(name);
         let res = (|| {
-            match fs::metadata(&path) {
-                Ok(meta) if meta.len() > roll => roll_files(&self.dir, name, keep)?,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            let open = || {
+                OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .append(true)
+                    .open(&path)
+            };
+            let mut file = open()?;
+            let length = file.metadata()?.len();
+            if length != 0 {
+                file.seek(SeekFrom::End(-1))?;
+                let mut tail = [0];
+                file.read_exact(&mut tail)?;
+                if tail[0] != b'\n' {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "existing log has an incomplete record append",
+                    ));
+                }
             }
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?
-                .write_all(format!("{line}\n").as_bytes())
+            if length > roll {
+                drop(file);
+                roll_files(&self.dir, name, keep)?;
+                file = open()?;
+            }
+            file.write_all(format!("{line}\n").as_bytes())
         })();
         if let Err(e) = res {
             self.error(&path, &e);
@@ -207,10 +222,13 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
             return; // An unavailable observation supplies no evidence of process exits.
         }
     };
-    let t = now();
+    let t = ShowTime {
+        wall: now(),
+        elapsed: Instant::now(),
+    };
     let empty = HashMap::new();
     let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = table.update(&list, named.unwrap_or(&empty), t, &mut read_process);
+    let fresh = table.update(&list, named.unwrap_or(&empty), t.wall, &mut read_process);
     if let Some(named) = named {
         table.fill(named);
     }
@@ -227,7 +245,7 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
                 .unwrap_or_default();
             format!(
                 "{{\"kind\":\"console-host\",\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
-                js(&iso(t)),
+                js(&iso(t.wall)),
                 host.json(),
                 client.as_ref().map_or_else(
                     || format!("{{\"pid\":{},\"unknown\":true}}", host.ppid),
@@ -237,10 +255,7 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
             )
         });
         let mut consoles = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
-        consoles.push_back((t, host.clone(), client));
-        while consoles.front().is_some_and(|c| c.0 + CONSOLE_LOOKBACK < t) {
-            consoles.pop_front();
-        }
+        remember_console(&mut consoles, (t, host.clone(), client));
         drop(consoles);
         let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
         log.consoles += 1;
@@ -267,6 +282,21 @@ fn text(hwnd: Hwnd, class: bool) -> String {
 struct ShowTime {
     wall: u64,
     elapsed: Instant,
+}
+
+/// Retains console samples; output selection separately checks recorded observation and birth times.
+fn remember_console(
+    consoles: &mut VecDeque<(ShowTime, Proc, Option<Proc>)>,
+    observation: (ShowTime, Proc, Option<Proc>),
+) {
+    let time = observation.0;
+    consoles.push_back(observation);
+    while consoles.front().is_some_and(|c| {
+        time.elapsed.saturating_duration_since(c.0.elapsed)
+            > Duration::from_secs(CONSOLE_LOOKBACK / TICKS_PER_SEC)
+    }) {
+        consoles.pop_front();
+    }
 }
 
 fn record_show(shown: &mut HashMap<usize, ShowTime>, window: usize, time: ShowTime) -> bool {
@@ -379,16 +409,16 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
         let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates: Vec<_> = list
             .iter()
-            .filter(|c| in_console_lookback(c.0, c.1.start, t))
+            .filter(|c| in_console_lookback(c.0.wall, c.1.start, t))
             .collect();
-        candidates.sort_by_key(|c| c.0);
+        candidates.sort_by_key(|c| c.0.wall);
         let (kept, omitted) = nearest(candidates, WINDOW_CONSOLES);
         let kept = kept
             .into_iter()
             .map(|(at, host, client)| {
                 format!(
                     "{{\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
-                    js(&iso(*at)),
+                    js(&iso(at.wall)),
                     host.json(),
                     client
                         .as_ref()
@@ -587,6 +617,7 @@ fn recent_from(
 ) -> std::io::Result<(usize, String)> {
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
     let since = iso(at.saturating_sub(span));
+    let until = iso(at);
     let mut n = 0;
     let mut files: Vec<String> = (1..=WINDOW_GENERATIONS)
         .rev()
@@ -608,8 +639,18 @@ fn recent_from(
                 ));
             }
         };
+        // The append writer terminates each record with a newline. A reader can catch an unfinished write.
+        if !body.is_empty() && !body.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "{}: incomplete record append; retry after the writer finishes",
+                    path.display()
+                ),
+            ));
+        }
         for line in body.lines() {
-            if line_at(line).is_some_and(|a| a >= since.as_str()) {
+            if line_at(line).is_some_and(|a| a >= since.as_str() && a <= until.as_str()) {
                 emit(line);
                 n += 1;
             }
@@ -646,34 +687,394 @@ fn status() -> i32 {
 
 const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status | processes --image NAME [--json]";
 
+#[derive(Debug, PartialEq)]
+enum Action {
+    Run { poll_ms: u64, consoles: bool },
+    Recent { minutes: u64, consoles: bool },
+    Status,
+    Processes,
+}
+
+fn parse_options(args: &[String]) -> Result<Action, String> {
+    let (verb, tail) = args.split_first().ok_or(USAGE)?;
+    if verb == "processes" {
+        // This command's parser checks its own selector/options before collecting anything.
+        return Ok(Action::Processes);
+    }
+    if verb == "status" && tail.is_empty() {
+        return Ok(Action::Status);
+    }
+    let numeric_flag = match verb.as_str() {
+        "run" => "--poll-ms",
+        "recent" => "--minutes",
+        _ => return Err(USAGE.into()),
+    };
+    let mut number = None;
+    let mut consoles = false;
+    let mut tail = tail.iter();
+    while let Some(arg) = tail.next() {
+        if arg == "--consoles" && !consoles {
+            consoles = true;
+        } else if arg == numeric_flag && number.is_none() {
+            let value = tail
+                .next()
+                .ok_or_else(|| format!("{numeric_flag} requires an unsigned integer"))?;
+            number = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{numeric_flag} requires an unsigned integer"))?,
+            );
+        } else {
+            return Err(format!("unexpected or repeated option: {arg}"));
+        }
+    }
+    Ok(if verb == "run" {
+        Action::Run {
+            poll_ms: number.unwrap_or(POLL_MS).clamp(20, 5000),
+            consoles,
+        }
+    } else {
+        Action::Recent {
+            minutes: number.unwrap_or(60),
+            consoles,
+        }
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |f: &str| args.iter().any(|a| a == f);
-    let value = |f: &str, default: u64| {
-        args.iter()
-            .position(|a| a == f)
-            .and_then(|i| args.get(i + 1))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
-    let code = match args.first().map(String::as_str) {
-        Some("run") => run(
-            value("--poll-ms", POLL_MS).clamp(20, 5000),
-            flag("--consoles"),
-        ),
-        Some("recent") => recent(value("--minutes", 60), flag("--consoles")),
-        Some("status") => status(),
-        Some("processes") => census::run(&args[1..]),
-        _ => {
-            eprintln!("{USAGE}");
-            2
+    let action = match parse_options(&args) {
+        Ok(action) => action,
+        Err(error) => {
+            eprintln!("winwatch: {error}");
+            std::process::exit(2);
         }
+    };
+    let code = match action {
+        Action::Run { poll_ms, consoles } => run(poll_ms, consoles),
+        Action::Recent { minutes, consoles } => recent(minutes, consoles),
+        Action::Status => status(),
+        Action::Processes => census::run(&args[1..]),
     };
     std::process::exit(code);
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn recorder_append_refuses_to_join_an_unfinished_tail() {
+        for (name, other) in [
+            ("windows.jsonl", "consoles.jsonl"),
+            ("consoles.jsonl", "windows.jsonl"),
+        ] {
+            let fixture = Fixture::new(&format!("unfinished-append-{name}"));
+            let path = fixture.0.join(name);
+            let partial =
+                "{\"at\":\"1970-01-01T00:30:00.000Z\",\"owner\":{\"cmdline\":\"authored-marker";
+            fs::write(&path, partial).unwrap();
+            let mut log = fixture.log();
+            log.write(name, u64::MAX, 4, "{\"id\":\"next\"}");
+            assert_eq!(log.errors, 1, "an unfinished append must be reported");
+            assert!(
+                log.last_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("incomplete record append")
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                partial,
+                "do not join a new record onto the unfinished tail"
+            );
+            log.write(other, u64::MAX, 1, "{\"id\":\"other-stream\"}");
+            assert_eq!(
+                log.errors, 1,
+                "an independent healthy stream must keep working"
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.0.join(other)).unwrap(),
+                "{\"id\":\"other-stream\"}\n"
+            );
+        }
+    }
+
+    #[test]
+    fn recorder_append_checks_completion_before_rotation() {
+        let fixture = Fixture::new("unfinished-before-roll");
+        let name = "windows.jsonl";
+        let partial = "{\"at\":\"1970-01-01T00:30:00.000Z\",\"unfinished\":";
+        fs::write(fixture.0.join(name), partial).unwrap();
+        fs::write(fixture.0.join("windows.jsonl.1"), "retained-one\n").unwrap();
+        fs::write(fixture.0.join("windows.jsonl.2"), "retained-two\n").unwrap();
+        let mut log = fixture.log();
+        log.write(name, 1, 2, "{\"id\":\"next\"}");
+        assert_eq!(
+            log.errors, 1,
+            "rotation must not conceal an unfinished append"
+        );
+        assert_eq!(fs::read_to_string(fixture.0.join(name)).unwrap(), partial);
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("windows.jsonl.1")).unwrap(),
+            "retained-one\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("windows.jsonl.2")).unwrap(),
+            "retained-two\n"
+        );
+    }
+
+    #[test]
+    fn recorder_append_keeps_completed_empty_lf_crlf_and_rotation_behavior() {
+        for initial in ["", "first\n", "first\r\n"] {
+            let fixture = Fixture::new("completed-append");
+            let path = fixture.0.join("windows.jsonl");
+            fs::write(&path, initial).unwrap();
+            let mut log = fixture.log();
+            log.write("windows.jsonl", u64::MAX, 4, "next");
+            assert_eq!(log.errors, 0);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{initial}next\n")
+            );
+            log.write("windows.jsonl", 1, 4, "after-roll");
+            assert_eq!(log.errors, 0);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "after-roll\n");
+            assert_eq!(
+                fs::read_to_string(fixture.0.join("windows.jsonl.1")).unwrap(),
+                format!("{initial}next\n")
+            );
+        }
+    }
+
+    fn completion_read(dir: &Path, emit: impl FnMut(&str)) -> std::io::Result<(usize, String)> {
+        recent_from(
+            dir,
+            record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC,
+            60,
+            true,
+            emit,
+        )
+    }
+
+    #[test]
+    fn recent_completion_rejects_truncated_records() {
+        let fixture = Fixture::new("recent-partial-record");
+        for name in [
+            "windows.jsonl",
+            "windows.jsonl.1",
+            "consoles.jsonl",
+            "consoles.jsonl.1",
+        ] {
+            let path = fixture.0.join(name);
+            let partial = "{\"kind\":\"window\",\"at\":\"1970-01-01T00:30:00.000Z\",\"owner\":{\"cmdline\":\"authored-marker";
+            fs::write(&path, partial).unwrap();
+            let mut emitted = Vec::new();
+            let result = completion_read(&fixture.0, |line| emitted.push(line.to_string()));
+            assert!(
+                result.is_err(),
+                "{name}: a partial append must not be a successful read"
+            );
+            assert!(
+                emitted.is_empty(),
+                "the incomplete record must not reach consumers"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                partial,
+                "reading must not repair the writer's file"
+            );
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn recent_completion_waits_for_the_append_newline() {
+        let fixture = Fixture::new("recent-no-newline");
+        let path = fixture.0.join("windows.jsonl");
+        let complete_json = "{\"at\":\"1970-01-01T00:30:00.000Z\",\"id\":\"authored\"}";
+        fs::write(&path, complete_json).unwrap();
+        let result = completion_read(&fixture.0, |_| panic!("an unfinished append was emitted"));
+        assert!(
+            result.is_err(),
+            "a JSON object alone is not an append completion boundary"
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        let mut emitted = Vec::new();
+        let (count, _) =
+            completion_read(&fixture.0, |line| emitted.push(line.to_string())).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(emitted, [complete_json]);
+    }
+
+    #[test]
+    fn recent_completion_accepts_empty_files_and_completed_lf_or_crlf_records() {
+        let fixture = Fixture::new("recent-complete-records");
+        for name in ["windows.jsonl.1", "consoles.jsonl.1"] {
+            fs::write(fixture.0.join(name), "").unwrap();
+        }
+        let first = "{\"at\":\"1970-01-01T00:20:00.000Z\",\"id\":\"first\"}";
+        let second = "{\"at\":\"1970-01-01T00:30:00.000Z\",\"id\":\"second\"}";
+        fs::write(
+            fixture.0.join("windows.jsonl"),
+            format!("{first}\n{second}\r\n"),
+        )
+        .unwrap();
+        let mut emitted = Vec::new();
+        let (count, _) =
+            completion_read(&fixture.0, |line| emitted.push(line.to_string())).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(emitted, [first, second]);
+    }
+
+    fn interval_record(at: u64, marker: &str) -> String {
+        format!("{{\"at\":{},\"id\":{}}}", js(&iso(at)), js(marker))
+    }
+
+    #[test]
+    fn recent_interval_zero_and_oversized_requests_exclude_future_records() {
+        let fixture = Fixture::new("recent-future-bounds");
+        let at = record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC;
+        let current = interval_record(at, "current");
+        let future = interval_record(at + TICKS_PER_SEC, "future");
+        for name in [
+            "windows.jsonl.1",
+            "windows.jsonl",
+            "consoles.jsonl.1",
+            "consoles.jsonl",
+        ] {
+            fs::write(fixture.0.join(name), format!("{current}\n{future}\n")).unwrap();
+        }
+        for minutes in [0, 60, u64::MAX] {
+            let mut emitted = Vec::new();
+            let (count, _) = recent_from(&fixture.0, at, minutes, true, |line| {
+                emitted.push(line.to_string())
+            })
+            .unwrap();
+            assert_eq!(
+                emitted,
+                vec![current.clone(); 4],
+                "the upper bound also applies with minutes={minutes}"
+            );
+            assert_eq!(count, 4);
+        }
+    }
+
+    #[test]
+    fn recent_interval_keeps_both_utc_endpoints() {
+        let fixture = Fixture::new("recent-inclusive-bounds");
+        let at = record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC;
+        let since = at - 60 * TICKS_PER_SEC;
+        let expired = interval_record(since - TICKS_PER_SEC / 1_000, "expired");
+        let lower = interval_record(since, "lower");
+        let upper = interval_record(at, "upper");
+        fs::write(
+            fixture.0.join("windows.jsonl"),
+            format!("{expired}\n{lower}\n{upper}\n"),
+        )
+        .unwrap();
+        let mut emitted = Vec::new();
+        let (count, _) = recent_from(&fixture.0, at, 1, false, |line| {
+            emitted.push(line.to_string())
+        })
+        .unwrap();
+        assert_eq!(emitted, [lower, upper]);
+        assert_eq!(count, 2);
+    }
+
+    fn cache_sample(pid: u32, wall: u64, elapsed: Instant) -> (ShowTime, Proc, Option<Proc>) {
+        (
+            ShowTime { wall, elapsed },
+            Proc {
+                pid,
+                ppid: 0,
+                start: 0,
+                image: "conhost.exe".into(),
+                path: None,
+                cmdline: None,
+                seen: wall,
+                gone: None,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn console_cache_expires_elapsed_samples_after_a_backward_utc_jump() {
+        use super::*;
+        let elapsed = Instant::now();
+        let mut queue = VecDeque::new();
+        remember_console(&mut queue, cache_sample(1, 100 * TICKS_PER_SEC, elapsed));
+        for second in 1..=30 {
+            remember_console(
+                &mut queue,
+                cache_sample(
+                    second + 1,
+                    u64::from(second) * TICKS_PER_SEC,
+                    elapsed + Duration::from_secs(second.into()),
+                ),
+            );
+        }
+        assert_eq!(
+            queue.len(),
+            11,
+            "future UTC at the front must not pin expired samples"
+        );
+        assert_eq!(queue.front().unwrap().1.pid, 21);
+    }
+
+    #[test]
+    fn console_cache_preserves_recent_context_across_a_forward_jump_and_correction() {
+        use super::*;
+        let elapsed = Instant::now();
+        let mut queue = VecDeque::new();
+        remember_console(&mut queue, cache_sample(1, 100 * TICKS_PER_SEC, elapsed));
+        remember_console(
+            &mut queue,
+            cache_sample(2, 10_000 * TICKS_PER_SEC, elapsed + Duration::from_secs(1)),
+        );
+        // The clock is corrected before this window. Its recorded interval still selects only sample 1.
+        let selected: Vec<_> = queue
+            .iter()
+            .filter(|c| in_console_lookback(c.0.wall, c.1.start, 102 * TICKS_PER_SEC))
+            .map(|c| c.1.pid)
+            .collect();
+        assert_eq!(
+            selected,
+            [1],
+            "elapsed-live context must survive the temporary forward jump"
+        );
+    }
+
+    #[test]
+    fn console_cache_keeps_the_inclusive_elapsed_boundary_and_metadata() {
+        use super::*;
+        let elapsed = Instant::now();
+        let mut queue = VecDeque::new();
+        let original = cache_sample(1, 100 * TICKS_PER_SEC, elapsed);
+        let host = original.1.clone();
+        remember_console(&mut queue, original);
+        remember_console(
+            &mut queue,
+            cache_sample(2, 110 * TICKS_PER_SEC, elapsed + Duration::from_secs(10)),
+        );
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.front().unwrap().1, host);
+        remember_console(
+            &mut queue,
+            cache_sample(
+                3,
+                110 * TICKS_PER_SEC + 1,
+                elapsed + Duration::from_secs(10) + Duration::from_nanos(100),
+            ),
+        );
+        assert_eq!(queue.iter().map(|c| c.1.pid).collect::<Vec<_>>(), [2, 3]);
+    }
     #[test]
     fn repeated_windows_ignore_forward_and_backward_wall_clock_jumps() {
         use super::*;

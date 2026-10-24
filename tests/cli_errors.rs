@@ -20,8 +20,11 @@ impl Fixture {
         Self(root)
     }
     fn run(&self, command: &str) -> Output {
+        self.invoke(&[command])
+    }
+    fn invoke(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_winwatch"))
-            .arg(command)
+            .args(args)
             .env("WINWATCH_HOME", &self.0)
             .creation_flags(0x08000000)
             .output()
@@ -75,4 +78,36 @@ fn an_unreadable_history_is_reported() {
 fn a_missing_history_is_empty() {
     let fixture = Fixture::new();
     assert!(fixture.run("recent").status.success());
+}
+
+#[test]
+fn malformed_controls_precede_history_and_admission_failures() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("state.json"), "{\"authored\":true}\n").unwrap();
+    fs::write(fixture.0.join("windows.jsonl"), [0xff]).unwrap();
+    // Block admission even if malformed run controls reach the runtime.
+    fs::create_dir(fixture.0.join("winwatch.lock")).unwrap();
+    for args in [
+        vec!["recent", "--minutes", "invalid"],
+        vec!["recent", "--minute", "2"],
+        vec!["recent", "--minutes"],
+        vec!["recent", "--consoles", "--consoles"],
+        vec!["recent", "--minutes", "1", "--minutes", "2"],
+        vec!["run", "--poll-ms", "invalid", "--consoles"],
+        vec!["status", "unexpected"],
+    ] {
+        let output = fixture.invoke(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.is_empty());
+        assert!(!error.contains("windows.jsonl") && !error.contains("winwatch.lock"));
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("state.json")).unwrap(),
+            "{\"authored\":true}\n"
+        );
+    }
+    let status = fixture.run("status");
+    assert_eq!(status.status.code(), Some(0));
+    assert_eq!(status.stdout, b"{\"authored\":true}\n");
 }

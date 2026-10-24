@@ -91,6 +91,8 @@ pub struct Retired {
 
 #[derive(Default)]
 pub struct Table {
+    /// Live rows' latest handle-supplied parents, including zero.
+    known_parents: HashMap<u32, u32>,
     pub alive: HashMap<u32, Proc>,
     pub dead: VecDeque<Retired>,
 }
@@ -100,6 +102,14 @@ fn file_name(path: &str) -> String {
 }
 
 impl Table {
+    fn remember_parent_read(&mut self, pid: u32, parent: Option<u32>) {
+        if let Some(parent) = parent {
+            self.known_parents.insert(pid, parent);
+        } else {
+            self.known_parents.remove(&pid);
+        }
+    }
+
     /// Takes in the running pids. `read` reads a pid seen for the first time; `named` gives a snapshot's parent and
     /// image for it, when one was taken. `now` is recorded FILETIME, not elapsed retention age.
     /// Returns the processes new in this list, in its order.
@@ -125,19 +135,25 @@ impl Table {
         let mut fresh = Vec::new();
         for &pid in pids {
             present.insert(pid);
-            if let Some(p) = self.alive.get(&pid) {
-                // the same process unless a snapshot names it otherwise (a pid reused between two polls)
+            let info = if let Some(p) = self.alive.get(&pid) {
+                // Check the candidate's creation time when snapshot labels change.
                 match named.get(&pid) {
                     Some((ppid, image))
                         if p.image != UNKNOWN_IMAGE && (p.ppid != *ppid || p.image != *image) => {}
                     _ => continue,
                 }
+                let info = read(pid);
+                if info.start != 0 && info.start == p.start {
+                    continue;
+                }
                 let mut old = self.alive.remove(&pid).expect("present");
                 old.gone = Some(now);
                 self.remember_dead(old, elapsed);
-            }
-            let info = read(pid);
-            // The snapshot can precede PID reuse; use it only for fields this handle could not read.
+                info
+            } else {
+                read(pid)
+            };
+            // The snapshot can precede PID reuse. Keep the available metadata from this handle together.
             let fallback = named.get(&pid);
             let ppid = info.ppid.or_else(|| fallback.map(|row| row.0)).unwrap_or(0);
             let image = info
@@ -156,6 +172,7 @@ impl Table {
                 seen: now,
                 gone: None,
             };
+            self.remember_parent_read(pid, info.ppid);
             self.alive.insert(pid, p.clone());
             fresh.push(p);
         }
@@ -167,6 +184,7 @@ impl Table {
             .collect();
         for pid in gone {
             let mut p = self.alive.remove(&pid).expect("listed");
+            self.known_parents.remove(&pid);
             p.gone = Some(now);
             self.remember_dead(p, elapsed);
         }
@@ -184,14 +202,15 @@ impl Table {
         self.dead.push_back(Retired { process, elapsed });
     }
 
-    /// Names the live processes still unknown from a snapshot's rows. Returns how many it named.
+    /// Names unknown live images from snapshot rows, filling parents only when the handle supplied none.
     pub fn fill(&mut self, named: &HashMap<u32, (u32, String)>) -> usize {
         let mut n = 0;
         for p in self.alive.values_mut() {
             if p.image == UNKNOWN_IMAGE
                 && let Some((ppid, image)) = named.get(&p.pid)
             {
-                (p.ppid, p.image) = (*ppid, image.clone());
+                p.image = image.clone();
+                p.ppid = self.known_parents.get(&p.pid).copied().unwrap_or(*ppid);
                 n += 1;
             }
         }
@@ -236,6 +255,7 @@ impl Table {
             seen,
             gone: None,
         };
+        self.remember_parent_read(pid, info.ppid);
         self.alive.insert(pid, process.clone());
         Some(process)
     }
@@ -407,10 +427,14 @@ fn read_process_with(pid: u32, census: bool) -> Info {
             std::ptr::null_mut(),
         ) >= 0)
             .then_some(basic.inherited_from_unique_process_id as u32);
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let path = (QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0)
-            .then(|| String::from_utf16_lossy(&buf[..len as usize]));
+        let path = image_path(&mut |buf| {
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                Ok(len as usize)
+            } else {
+                Err(GetLastError())
+            }
+        });
         let cmdline = if census {
             None
         } else {
@@ -444,6 +468,18 @@ fn read_process_with(pid: u32, census: bool) -> Info {
             path,
             cmdline,
             memory,
+        }
+    }
+}
+
+/// Reads an image name from the same process handle as the other metadata.
+fn image_path(query: &mut dyn FnMut(&mut [u16]) -> Result<usize, u32>) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        match query(&mut buf) {
+            Ok(len) if len <= buf.len() => return Some(String::from_utf16_lossy(&buf[..len])),
+            Err(122) if buf.len() < 32_768 => buf.resize(buf.len() * 2, 0), // ERROR_INSUFFICIENT_BUFFER
+            _ => return None,
         }
     }
 }
@@ -492,6 +528,47 @@ unsafe fn command_line(h: Handle) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn image_path_reads_available_names_after_a_small_buffer() {
+        let expected = "a".repeat(1536);
+        let value: Vec<_> = expected.encode_utf16().collect();
+        let path = image_path(&mut |buffer| {
+            if buffer.len() <= value.len() {
+                return Err(122); // ERROR_INSUFFICIENT_BUFFER
+            }
+            buffer[..value.len()].copy_from_slice(&value);
+            Ok(value.len())
+        });
+        assert_eq!(path, Some(expected));
+    }
+
+    #[test]
+    fn image_path_access_failures_do_not_retry() {
+        let mut calls = 0;
+        assert_eq!(
+            image_path(&mut |_| {
+                calls += 1;
+                Err(5)
+            }),
+            None
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn image_path_capacity_and_retry_count_remain_bounded() {
+        let mut capacities = Vec::new();
+        assert_eq!(
+            image_path(&mut |buffer| {
+                capacities.push(buffer.len());
+                Err(122)
+            }),
+            None
+        );
+        assert!(capacities.len() <= 6);
+        assert!(capacities.iter().all(|&size| size <= 32_768));
+    }
     use super::*;
     use crate::record::TICKS_PER_SEC;
 
@@ -600,7 +677,12 @@ mod tests {
     fn current_handle_metadata_overrides_stale_snapshot() {
         for (path, snapshot_image, expected_image, console_host) in [
             ("owned/worker.exe", "conhost.exe", "worker.exe", false),
-            ("owned/OpenConsole.exe", "worker.exe", "OpenConsole.exe", true),
+            (
+                "owned/OpenConsole.exe",
+                "worker.exe",
+                "OpenConsole.exe",
+                true,
+            ),
         ] {
             let mut table = Table::default();
             let mut read = |_| Info {
@@ -807,12 +889,7 @@ mod tests {
             ..Info::default()
         };
         table
-            .observe_current_at(
-                9,
-                wall + 1,
-                clock + Duration::from_secs(1),
-                current,
-            )
+            .observe_current_at(9, wall + 1, clock + Duration::from_secs(1), current)
             .unwrap();
         assert_eq!(table.find(9, 10).unwrap().start, 10);
         assert_eq!(table.find(9, 0).unwrap().start, 20);
@@ -828,6 +905,155 @@ mod tests {
             "fresh-owner replacement must use elapsed retention too"
         );
         assert_eq!(table.find(9, 0).unwrap().start, 20);
+    }
+
+    #[test]
+    fn later_naming_preserves_each_handle_parent_and_fills_only_missing_parents() {
+        for observed in [false, true] {
+            for (parent, expected) in [(Some(2), 2), (Some(0), 0), (None, 1)] {
+                let mut table = Table::default();
+                let info = Info {
+                    start: 10,
+                    exit: Some(0),
+                    ppid: parent,
+                    ..Info::default()
+                };
+                if observed {
+                    table.observe_current(9, 100, info).unwrap();
+                } else {
+                    table.update(&[9], &HashMap::new(), 100, &mut |_| info.clone());
+                }
+                assert_eq!(table.alive[&9].image, UNKNOWN_IMAGE);
+                assert_eq!(table.fill(&named(&[(9, 1, "worker.exe")])), 1);
+                assert_eq!(table.alive[&9].image, "worker.exe");
+                assert_eq!(table.alive[&9].ppid, expected);
+            }
+        }
+    }
+    #[test]
+    fn later_naming_does_not_inherit_parent_availability_from_an_older_observation() {
+        let mut table = Table::default();
+        table.update(&[9], &HashMap::new(), 100, &mut |_| Info {
+            start: 10,
+            ppid: Some(2),
+            ..Info::default()
+        });
+        table.update(&[], &HashMap::new(), 101, &mut |_| unreachable!());
+        table.update(&[9], &HashMap::new(), 102, &mut |_| Info::default());
+        table.fill(&named(&[(9, 3, "worker.exe")]));
+        assert_eq!(
+            table.alive[&9].ppid, 3,
+            "a reused PID may need snapshot fallback"
+        );
+        table
+            .observe_current(
+                9,
+                103,
+                Info {
+                    start: 20,
+                    exit: Some(0),
+                    ppid: Some(4),
+                    ..Info::default()
+                },
+            )
+            .unwrap();
+        table
+            .observe_current(
+                9,
+                104,
+                Info {
+                    start: 20,
+                    exit: Some(0),
+                    ..Info::default()
+                },
+            )
+            .unwrap();
+        table.fill(&named(&[(9, 5, "worker.exe")]));
+        assert_eq!(
+            table.alive[&9].ppid, 5,
+            "a fresh unknown read cannot retain a prior availability flag"
+        );
+    }
+
+    #[test]
+    fn candidate_snapshot_cannot_report_an_unchanged_console_host_again() {
+        let mut table = Table::default();
+        let mut calls = 0;
+        let mut read = |_| {
+            calls += 1;
+            Info {
+                start: 10,
+                exit: Some(0),
+                ppid: Some(1),
+                path: Some("bin/conhost.exe".into()),
+                ..Info::default()
+            }
+        };
+        let first = table.update(&[9], &named(&[(9, 1, "conhost.exe")]), 100, &mut read);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].is_console_host());
+        let second = table.update(&[9], &named(&[(9, 2, "conhost.exe")]), 200, &mut read);
+        assert!(
+            second.is_empty(),
+            "a stale snapshot cannot create another observation of the same known generation"
+        );
+        assert_eq!(
+            calls, 2,
+            "one read per mismatch, without an extra generation query"
+        );
+        assert!(table.dead.is_empty());
+        assert_eq!(
+            table.alive[&9], first[0],
+            "keep the original ancestry and seen time"
+        );
+    }
+
+    #[test]
+    fn candidate_snapshot_still_reports_and_retires_a_changed_generation() {
+        let mut table = Table::default();
+        table.update(&[9], &named(&[(9, 1, "worker.exe")]), 100, &mut |_| Info {
+            start: 10,
+            exit: Some(0),
+            ppid: Some(1),
+            path: Some("bin/worker.exe".into()),
+            ..Info::default()
+        });
+        let mut calls = 0;
+        let fresh = table.update(&[9], &named(&[(9, 2, "conhost.exe")]), 200, &mut |_| {
+            calls += 1;
+            Info {
+                start: 20,
+                exit: Some(0),
+                ppid: Some(2),
+                path: Some("bin/conhost.exe".into()),
+                ..Info::default()
+            }
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].start, 20);
+        assert!(fresh[0].is_console_host());
+        assert_eq!(table.dead.len(), 1);
+        assert_eq!(table.find(9, 10).unwrap().start, 10);
+    }
+
+    #[test]
+    fn candidate_snapshot_cannot_confirm_an_unknown_birth_by_matching_zero() {
+        let mut table = Table::default();
+        table.update(&[9], &named(&[(9, 1, "worker.exe")]), 100, &mut |_| {
+            Info::default()
+        });
+        let fresh = table.update(&[9], &named(&[(9, 2, "conhost.exe")]), 200, &mut |_| {
+            Info::default()
+        });
+        assert_eq!(
+            fresh.len(),
+            1,
+            "unknown times cannot confirm an existing generation"
+        );
+        assert_eq!(fresh[0].start, 0);
+        assert!(fresh[0].is_console_host());
+        assert_eq!(table.dead.len(), 1);
     }
 
     #[test]

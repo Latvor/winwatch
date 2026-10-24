@@ -150,3 +150,98 @@ fn child_fixture() {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
 }
+
+struct ImageFixture {
+    root: std::path::PathBuf,
+    child: Option<Owned>,
+}
+
+impl Drop for ImageFixture {
+    fn drop(&mut self) {
+        // Close the owned process before removing its image, on assertion failures too.
+        drop(self.child.take());
+        std::fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+fn check_owned_image(label: &str, image: &str, segments: usize) {
+    use std::os::windows::ffi::OsStrExt;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("{label}-census-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut fixture = ImageFixture { root, child: None };
+    let mut directory = fixture.root.clone();
+    for index in 0..segments {
+        directory.push(format!("segment-{index}-{}", "a".repeat(150)));
+    }
+    std::fs::create_dir_all(&directory).unwrap();
+    let child_exe = directory.join(image);
+    if segments != 0 {
+        assert!(child_exe.as_os_str().encode_wide().count() > 1024);
+    }
+    let ready = fixture.root.join("ready");
+    std::fs::copy(std::env::current_exe().unwrap(), &child_exe).unwrap();
+    // Canonical Windows paths carry the extended-length prefix for the native launch.
+    fixture.child = Some(Owned(
+        Command::new(std::fs::canonicalize(&child_exe).unwrap())
+            .args(["--ignored", "--exact", "child_fixture"])
+            .env("CENSUS_FIXTURE_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0200)
+            .spawn()
+            .unwrap(),
+    ));
+    let child = fixture.child.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "owned image child did not become ready"
+        );
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "owned image child exited early"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = query(&["processes", "--image", image, "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let row = text
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with(&format!("{{\"pid\":{},", child.0.id()))
+        })
+        .expect("owned image missing");
+    assert!(row.contains(&format!("\"image\":\"{image}\"")), "{row}");
+    assert!(row.contains("\"image_source\":\"handle\""), "{row}");
+    assert!(row.contains("\"selected_root\":true"), "{row}");
+    assert!(row.contains("\"state\":\"observed\""), "{row}");
+    assert!(
+        !row.contains("\"start\":null") && !row.contains("\"path\":null"),
+        "{row}"
+    );
+    child.0.stdin.take();
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
+fn census_unicode_owned_image_is_selected() {
+    let image = format!("{}.exe", "界".repeat(90));
+    assert!(image.len() > 260 && image.encode_utf16().count() < 255);
+    check_owned_image("unicode", &image, 0);
+}
+
+#[test]
+fn image_path_of_an_owned_long_path_process_is_available() {
+    check_owned_image("long-path", "authored-path-census-child.exe", 7);
+}

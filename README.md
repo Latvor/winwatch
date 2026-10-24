@@ -8,14 +8,20 @@ Diagnostic observations of windows shown on the resident's desktop and console h
   - Every N ms (default 100) it lists the running process ids and reads each new process once: its parent, creation time, image path and command line. Arguments that look like credentials (values after `--token`, `--password` and similar flags, `key=value` pairs whose key names a secret, and tokens in common credential formats) are written as `[redacted]`.
   - It installs an out-of-context WinEvent hook for windows being shown. Each recorded window's owner is read afresh through a process handle, then the window's owner PID is checked again; it injects nothing into other processes.
   - With `--consoles`, the polling path also attempts separate console-host records.
-- `winwatch recent [--minutes N] [--consoles]` prints retained records from the last N minutes (default 60): windows, plus console hosts with `--consoles`. Durations too large for the tick count saturate instead of wrapping into a shorter interval. File availability and retention still limit the result.
+- `winwatch recent [--minutes N] [--consoles]` prints retained records from the last N minutes (default 60): windows, plus console hosts with `--consoles`. Durations too large for the tick count saturate instead of wrapping into a shorter interval. The interval includes both UTC endpoints and excludes records dated after the query time, including retained future timestamps after a clock adjustment. File availability and retention still limit the result. A nonempty record file without its final newline is an incomplete append: the read reports an error and exits 1, so consumers cannot mistake a truncated record for a successful clean reading. Retry after the writer finishes. Empty files and completed LF or CRLF records remain accepted; reading never modifies the files.
 - `winwatch status` prints the heartbeat.
 - `winwatch processes --image NAME [--json]` makes one fresh, read-only Windows process census for an exact image
   basename (ASCII case insensitive) and its observed current descendants. It does not start the resident or read or
   write its record folder. For example, `winwatch processes --image codex.exe --json` reports individual process
   generations and memory measurements without querying command lines.
 
+Recorder and read commands reject unknown, repeated, missing-value and malformed numeric options with exit 2
+before opening records or attempting resident admission. Only an absent option receives its default. Valid polling
+intervals retain the 20–5000 ms clamp; `recent --minutes 0` and large unsigned intervals remain accepted.
+
 ### Reading a process census
+
+The Windows `--image` limit is 260 UTF-16 code units, rather than UTF-8 bytes. Non-ASCII basenames within that limit are accepted; ASCII case-insensitive exact matching and the existing character/path restrictions still apply.
 
 The JSON schema is `winwatch.process-census/v1`. `started_at`, `finished_at` and each row's `sampled_at` are UTC;
 `collector_pid` identifies the observer. `enumerated`, `identity_unavailable` and `memory_unavailable` count the entire
@@ -65,6 +71,8 @@ The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user
 - `consoles.jsonl` (with `--consoles`, rolled at 16 MiB). Attempts a `console-host` record for each host first recognized by polling; callback-first discovery or later naming can omit a host. Each carries the host, its client (the console program it was started for, which is its parent) and the client's chain, with command lines cut to 300 characters.
 - `state.json`, the heartbeat, rewritten every 30 s. It holds counts, the average poll cost and any write error.
 
+Before appending or rotating a nonempty log, the recorder reads its final byte through the append handle. An unfinished record leaves that file and its archives intact and reports a write error in the heartbeat. Later records cannot be joined onto that tail and conceal the incomplete append. Other healthy log streams continue. This requires read access as well as append access to existing logs; no automatic truncation or repair is performed. The resident lock and in-process log mutex coordinate recorder writers, not external programs that ignore them.
+
 A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `start` is the creation FILETIME as a decimal string. A parent the record never saw is `{pid, unknown: true}`.
 
 ## Reading a window
@@ -79,8 +87,12 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 - **Process identity.** A window-owner record requires a fresh known creation time, no observed process exit, creation no later than the window observation, and the same window-owner PID after the process read. Failed reads or changed owners produce an unknown owner without cached ancestry. Cached dead generations remain available for historical parent matching, never as current owners. The window and process queries are separate samples, so this is not an atomic ownership proof. Parent matching still uses cached observations: PID reuse between polls with the same parent and image, unknown times and approximate exit observations can leave ancestry ambiguous. Attribution remains provisional.
 - **A record, not proof.** A chain is what winwatch saw, not proof of which process asked for a window.
 - **Snapshot fallback.** New cached process rows prefer the parent and image available from their process handle. The earlier snapshot fills each missing field independently; it does not overwrite known handle metadata after PID reuse.
+- **Snapshot generation checks.** A changed snapshot parent/image triggers the existing process read. Matching known creation times preserve the cached observation and avoid reporting the same console host again. Unknown creation times remain provisional.
+- **Later snapshot naming.** An unnamed cached row may receive its image and an unreadable parent from a later snapshot. A parent already supplied by its latest handle read, including zero, stays intact. Parent availability resets with each new valid observation or reused PID.
+- **Long image paths.** A handle image query that needs more space grows its UTF-16 buffer from 1,024 to at most 32,768 code units, with at most six attempts. Other query errors remain unknown. Ordinary paths still use one query; retries keep the same process handle and identity context.
 - **Processes it cannot open.** They are named by a toolhelp snapshot every 5 s, without a command line.
 - **Coverage.** Window events cover the resident's interactive desktop. Process enumeration can include processes outside that desktop where access permits.
+- **Console cache retention.** When a new console host is queued, observations older than ten seconds of monotonic elapsed time are removed. UTC adjustments cannot pin old samples or prematurely discard recent context. Window selection still applies the recorded UTC observation interval and birth-time guard; those timestamps and output fields are unchanged. With no new hosts, the last cached batch remains.
 - **Historical process retention.** Exited process observations expire after fifteen minutes of monotonic elapsed time. UTC adjustments do not shorten or extend that cache lifetime; birth and observed-exit FILETIME values remain unchanged for historical parent matching and output.
 - **Single instance.** One instance runs at a time; it holds `winwatch.lock` in the record folder.
 
