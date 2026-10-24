@@ -186,16 +186,27 @@ struct Reading {
 
 impl Reading {
     fn collect(image: &str) -> Result<Self, String> {
-        let started_at = crate::now();
         let clock = Instant::now();
-        let named = snapshot_checked()?;
+        Self::collect_with(image, snapshot_checked, read_census_process, || {
+            clock.elapsed()
+        })
+    }
+
+    fn collect_with(
+        image: &str,
+        snapshot: impl FnOnce() -> Result<HashMap<u32, (u32, String)>, String>,
+        mut read: impl FnMut(u32) -> Info,
+        elapsed: impl Fn() -> Duration,
+    ) -> Result<Self, String> {
+        let started_at = crate::now();
+        let named = snapshot()?;
         let mut rows = HashMap::with_capacity(named.len());
         for (pid, (parent_pid, snapshot_image)) in named {
             // Cooperative budget: checked between Win32 queries, not a promise to cancel a blocked OS call.
-            if clock.elapsed() >= Duration::from_secs(10) {
+            if elapsed() >= Duration::from_secs(10) {
                 return Err("process census exceeded its query budget".into());
             }
-            let info = read_census_process(pid);
+            let info = read(pid);
             let (image, image_source) = match info.path.as_deref() {
                 Some(path) => (
                     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string(),
@@ -217,6 +228,10 @@ impl Reading {
             );
         }
         let selection = select(&rows, image, SELECTED_MAX)?;
+        // The snapshot may be empty, and the last OS read or selection may use up the remaining budget.
+        if elapsed() >= Duration::from_secs(10) {
+            return Err("process census exceeded its query budget".into());
+        }
         Ok(Self {
             rows,
             selection,
@@ -318,6 +333,60 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::procs::Memory;
+
+    #[test]
+    fn census_budget_covers_an_empty_snapshot() {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let reading = Reading::collect_with(
+            "codex.exe",
+            || {
+                elapsed.set(Duration::from_secs(10));
+                Ok(HashMap::new())
+            },
+            |_| panic!("empty snapshot must not query a process"),
+            || elapsed.get(),
+        );
+        assert!(
+            matches!(reading, Err(error) if error.contains("query budget")),
+            "an empty snapshot that exhausts the budget cannot be a successful reading"
+        );
+    }
+
+    #[test]
+    fn census_budget_covers_the_final_process_read() {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let reading = Reading::collect_with(
+            "codex.exe",
+            || Ok(HashMap::from([(7, (0, "codex.exe".into()))])),
+            |_| {
+                elapsed.set(Duration::from_secs(11));
+                Info::default()
+            },
+            || elapsed.get(),
+        );
+        assert!(
+            matches!(reading, Err(error) if error.contains("query budget")),
+            "the final process read must not publish a result after the budget"
+        );
+    }
+
+    #[test]
+    fn census_budget_keeps_in_budget_empty_and_populated_readings() {
+        for named in [
+            HashMap::new(),
+            HashMap::from([(7, (0, "codex.exe".into()))]),
+        ] {
+            let reading = Reading::collect_with(
+                "codex.exe",
+                || Ok(named.clone()),
+                |_| Info::default(),
+                || Duration::from_millis(9_999),
+            )
+            .unwrap();
+            assert_eq!(reading.rows.len(), named.len());
+            assert_eq!(reading.selection.ids.len(), named.len());
+        }
+    }
 
     fn row(pid: u32, parent: u32, start: u64, image: &str) -> Row {
         Row {

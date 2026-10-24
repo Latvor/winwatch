@@ -43,7 +43,8 @@ root has ever launched. `wsl: not-read` makes the Windows boundary explicit. No 
 is performed. A successful empty selection is a dated empty reading, not evidence that enumeration failed.
 
 The command refuses malformed selectors (exit 2), failed/incomplete enumeration, more than 65,536 enumerated rows,
-more than 4,096 selected rows, or a 10-second query budget exceeded between OS calls (exit 1). The cooperative budget
+more than 4,096 selected rows, or a 10-second query budget exhausted between OS calls or before returning the
+reading (exit 1), including an empty snapshot or a final process read that finishes late. The cooperative budget
 does not cancel an OS call already in progress. Successful readings exit 0, including empty ones. Snapshot-level
 failure produces no successful JSON document; per-process access failures remain visible in row state and counts.
 The command creates no children, changes no target process, and requires no resident installation.
