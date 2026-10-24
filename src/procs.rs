@@ -137,15 +137,15 @@ impl Table {
                 self.remember_dead(old, elapsed);
             }
             let info = read(pid);
-            let (ppid, image) = match named.get(&pid) {
-                Some((ppid, image)) => (*ppid, image.clone()),
-                None => (
-                    info.ppid.unwrap_or(0),
-                    info.path
-                        .as_deref()
-                        .map_or_else(|| UNKNOWN_IMAGE.to_string(), file_name),
-                ),
-            };
+            // The snapshot can precede PID reuse; use it only for fields this handle could not read.
+            let fallback = named.get(&pid);
+            let ppid = info.ppid.or_else(|| fallback.map(|row| row.0)).unwrap_or(0);
+            let image = info
+                .path
+                .as_deref()
+                .map(file_name)
+                .or_else(|| fallback.map(|row| row.1.clone()))
+                .unwrap_or_else(|| UNKNOWN_IMAGE.to_string());
             let p = Proc {
                 pid,
                 ppid,
@@ -594,6 +594,51 @@ mod tests {
         t.update(&ids(&c3), &named(&c3), 300, &mut read);
         let c = t.chain(&tar);
         assert!(c[1].contains("pythonw.exe"), "{c:?}");
+    }
+
+    #[test]
+    fn current_handle_metadata_overrides_stale_snapshot() {
+        for (path, snapshot_image, expected_image, console_host) in [
+            ("owned/worker.exe", "conhost.exe", "worker.exe", false),
+            ("owned/OpenConsole.exe", "worker.exe", "OpenConsole.exe", true),
+        ] {
+            let mut table = Table::default();
+            let mut read = |_| Info {
+                start: 20,
+                exit: Some(0),
+                ppid: Some(22),
+                path: Some(path.into()),
+                ..Info::default()
+            };
+            let fresh = table.update(&[9], &named(&[(9, 11, snapshot_image)]), 30, &mut read);
+            let row = &fresh[0];
+            assert_eq!(row.start, 20);
+            assert_eq!((row.ppid, row.image.as_str()), (22, expected_image));
+            assert_eq!(row.is_console_host(), console_host);
+            assert_eq!(table.chain(row), ["{\"pid\":22,\"unknown\":true}"]);
+            assert_eq!(table.alive[&9], *row);
+        }
+    }
+
+    #[test]
+    fn handle_fields_override_only_the_metadata_they_actually_supply() {
+        for (parent, path, expected_parent, expected_image) in [
+            (Some(0), None, 0, "snapshot.exe"),
+            (None, Some("owned/current.exe"), 11, "current.exe"),
+            (None, None, 11, "snapshot.exe"),
+        ] {
+            let mut table = Table::default();
+            let mut read = |_| Info {
+                ppid: parent,
+                path: path.map(str::to_string),
+                ..Info::default()
+            };
+            let fresh = table.update(&[9], &named(&[(9, 11, "snapshot.exe")]), 30, &mut read);
+            assert_eq!(
+                (fresh[0].ppid, fresh[0].image.as_str()),
+                (expected_parent, expected_image)
+            );
+        }
     }
 
     #[test]
