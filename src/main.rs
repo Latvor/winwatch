@@ -167,7 +167,8 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Holds `dir/winwatch.lock` open with no sharing for the life of the process; None when another winwatch holds it.
-fn single_instance(dir: &Path) -> Option<Handle> {
+fn single_instance(dir: &Path) -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     let p = wide(&dir.join("winwatch.lock").to_string_lossy());
     // SAFETY: a null-terminated path; the handle is kept open on purpose until exit.
     let h = unsafe {
@@ -181,13 +182,31 @@ fn single_instance(dir: &Path) -> Option<Handle> {
             std::ptr::null_mut(),
         )
     };
-    (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(h)
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(32) {
+            Ok(None) // ERROR_SHARING_VIOLATION: a resident already owns the lock.
+        } else {
+            Err(error)
+        }
+    } else {
+        // SAFETY: ownership of the successfully created handle transfers once.
+        Ok(Some(unsafe { OwnedHandle::from_raw_handle(h) }))
+    }
 }
 
 /// One poll: new processes go into the table, and each new console host is kept with its client (and written,
 /// with `--consoles`). With `named` (a toolhelp snapshot), processes not yet named are named from it.
 fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool) {
-    let list = pids();
+    let list = match pids() {
+        Ok(list) => list,
+        Err(error) => {
+            let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.errors += 1;
+            log.last_error = Some(format!("process enumeration: {error}"));
+            return; // An unavailable observation supplies no evidence of process exits.
+        }
+    };
     let t = now();
     let empty = HashMap::new();
     let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,9 +482,16 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
         eprintln!("winwatch: cannot make {}: {e}", dir.display());
         return 1;
     }
-    let Some(_lock) = single_instance(&dir) else {
-        println!("{} another winwatch holds the lock; exiting", iso(now()));
-        return 0;
+    let _lock = match single_instance(&dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            println!("{} another winwatch holds the lock; exiting", iso(now()));
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("winwatch: {}: {error}", dir.join("winwatch.lock").display());
+            return 1;
+        }
     };
     let shared = Shared {
         table: Mutex::new(Table::default()),
@@ -558,7 +584,7 @@ fn recent_from(
     minutes: u64,
     consoles: bool,
     mut emit: impl FnMut(&str),
-) -> (usize, String) {
+) -> std::io::Result<(usize, String)> {
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
     let since = iso(at.saturating_sub(span));
     let mut n = 0;
@@ -571,8 +597,16 @@ fn recent_from(
         files.extend(["consoles.jsonl.1".into(), "consoles.jsonl".into()]);
     }
     for name in files {
-        let Ok(body) = fs::read_to_string(dir.join(name)) else {
-            continue;
+        let path = dir.join(name);
+        let body = match fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ));
+            }
         };
         for line in body.lines() {
             if line_at(line).is_some_and(|a| a >= since.as_str()) {
@@ -581,11 +615,18 @@ fn recent_from(
             }
         }
     }
-    (n, since)
+    Ok((n, since))
 }
 
 fn recent(minutes: u64, consoles: bool) -> i32 {
-    let (n, since) = recent_from(&home(), now(), minutes, consoles, |line| println!("{line}"));
+    let (n, since) = match recent_from(&home(), now(), minutes, consoles, |line| println!("{line}"))
+    {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("winwatch: {error}");
+            return 1;
+        }
+    };
     eprintln!("winwatch: {n} record(s) since {since}");
     0
 }
@@ -850,7 +891,8 @@ mod tests {
             let mut lines = Vec::new();
             let (count, since) = recent_from(&root, at, minutes, consoles, |line| {
                 lines.push(line.to_owned())
-            });
+            })
+            .unwrap();
             fs::write(root.join(format!("{label}-output.txt")), lines.join("\n")).unwrap();
             fs::write(root.join(format!("{label}-query.txt")), format!("at={at}\nminutes={minutes}\nconsoles={consoles}\nsince={since}\ncount={count}\n")).unwrap();
             assert_eq!(lines, expected, "{label}");

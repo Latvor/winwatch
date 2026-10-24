@@ -251,18 +251,33 @@ impl Table {
 }
 
 /// The running process ids.
-pub fn pids() -> Vec<u32> {
+pub fn pids() -> std::io::Result<Vec<u32>> {
+    enumerate_pids(&mut |buf, needed| {
+        // SAFETY: the buffer's size in bytes is passed.
+        if unsafe { K32EnumProcesses(buf.as_mut_ptr(), (buf.len() * 4) as u32, needed) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn enumerate_pids(
+    enumerate: &mut dyn FnMut(&mut [u32], &mut u32) -> std::io::Result<()>,
+) -> std::io::Result<Vec<u32>> {
     let mut buf = vec![0u32; 4096];
     loop {
         let mut needed = 0u32;
         let bytes = (buf.len() * 4) as u32;
-        // SAFETY: the buffer's size in bytes is passed.
-        if unsafe { K32EnumProcesses(buf.as_mut_ptr(), bytes, &mut needed) } == 0 {
-            return Vec::new();
-        }
+        enumerate(&mut buf, &mut needed)?;
         if needed < bytes {
             buf.truncate(needed as usize / 4);
-            return buf;
+            return Ok(buf);
+        }
+        if buf.len() >= 4 * 1024 * 1024 {
+            return Err(std::io::Error::other(
+                "process list exceeded its 16 MiB capacity",
+            ));
         }
         buf = vec![0u32; buf.len() * 2];
     }
@@ -462,6 +477,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_repeatedly_full_pid_query_has_a_capacity_bound() {
+        let mut attempts = 0;
+        let result = enumerate_pids(&mut |buffer, needed| {
+            attempts += 1;
+            if attempts > 11 {
+                // Stop the old implementation safely rather than letting the fixture exhaust memory.
+                return Err(std::io::Error::other("fixture stopped an unbounded query"));
+            }
+            *needed = (buffer.len() * 4) as u32;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(
+            attempts <= 11,
+            "PID-list retries must stop before exceeding 16 MiB"
+        );
+    }
+
+    #[test]
+    fn a_failed_pid_query_is_not_a_valid_empty_snapshot() {
+        let result =
+            enumerate_pids(&mut |_, _| Err(std::io::Error::other("authored enumeration failure")));
+        assert!(result.is_err());
+    }
+
     fn named(r: &[(u32, u32, &str)]) -> HashMap<u32, (u32, String)> {
         r.iter().map(|&(a, b, c)| (a, (b, c.to_string()))).collect()
     }
@@ -628,7 +669,7 @@ mod tests {
         assert!(info.cmdline.is_some_and(|c| !c.is_empty()));
         let snap = snapshot();
         assert_eq!(info.ppid, snap.get(&me).map(|r| r.0));
-        assert!(pids().contains(&me));
+        assert!(pids().unwrap().contains(&me));
     }
 
     #[test]
@@ -638,7 +679,7 @@ mod tests {
         let t = std::time::Instant::now();
         let mut count = 0;
         for _ in 0..n {
-            count = pids().len();
+            count = pids().unwrap().len();
         }
         let list = t.elapsed().as_micros() / n;
         let t = std::time::Instant::now();
@@ -646,7 +687,7 @@ mod tests {
             snapshot();
         }
         let snap = t.elapsed().as_micros() / 5;
-        let all = pids();
+        let all = pids().unwrap();
         let t = std::time::Instant::now();
         for &p in &all {
             let _ = read_process(p);
