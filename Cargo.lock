@@ -3,5 +3,13 @@
 version = 4
 
 [[package]]
+name = "lineup-storage"
+version = "0.1.0"
+source = "git+https://github.com/nestharus/lineup?rev=1070a9119cbd39dc811346e42e8043d55a8affe3#1070a9119cbd39dc811346e42e8043d55a8affe3"
+
+[[package]]
 name = "winwatch"
 version = "0.1.0"
+dependencies = [
+ "lineup-storage",
+]

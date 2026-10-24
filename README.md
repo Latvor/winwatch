@@ -83,7 +83,9 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 
 ## Build and check
 
-The package has no downloaded crates.
+The recorder has no external Rust dependencies. The qualification example uses the
+published `lineup-storage` JSON and SHA-256 APIs as a pinned development dependency;
+it does not copy them or add them to the installed recorder.
 
 ```
 cargo build --offline --release
@@ -94,6 +96,49 @@ cargo test --offline --release -- --ignored --nocapture poll_cost
 ```
 
 The last command prints component timings for PID enumeration, snapshots and individual process reads. It does not measure complete production polling, locking, serialization or persistence.
+
+## Owned capture qualification
+
+`cargo build --locked --release --example capture_witness` builds a separate
+qualification example. It does not install or start a recorder. The example and
+recorder reuse this package's process and record modules through its library.
+Run the example's tests with `WINWATCH_TEST_ROOT` set to a fresh owned artifact
+directory:
+
+```text
+cargo test --locked --release --example capture_witness
+capture_witness FRESH_OUTPUT STORE RECORDER_PID RECORDER_START RECORDER_IMAGE RECORDER_SHA256
+```
+
+Use the existing process owner to admit and directly wait for the example under
+an owned Job, without a console window. The operating recorder's owner supplies
+the exact current process generation, image identity, public heartbeat and approved
+bounded window-record input. The example does not grant access to a capture store.
+It opens only the designated recorder for limited metadata queries, never its
+command line, and retains that handle and a read-only executable handle across
+the encounter. Image hashing is bounded. It requires matching fresh heartbeat
+identity and observed progress. It does not stop or modify that process or task.
+
+The example creates three owned, blank-caption root windows with distinct native
+random classes: a nonactivating visible window, a never-shown window and a 10 ms
+show. It retains their HWNDs until readback and then destroys only those windows.
+The subject process is already running before its shows; this does not test an
+already-visible window at recorder startup or a short-lived subject process.
+
+It reads only the appended portion of the designated window stream, with limits
+of 16 MiB, 4,096 lines, 256 KiB per line and a 40-second heartbeat wait. A changed
+file identity, truncation, partial line or exhausted allowance is incomplete
+coverage; it does not chase rotations. Shared JSON parsing rejects malformed or
+duplicate-key records. Exact top-level kind, owned PID, creation string, random
+class, retained HWND and bounded observation time select a fresh output projection.
+Raw rows, titles, ancestry, command lines and console candidates are never output.
+
+The result distinguishes each window's observed outcome. Hidden absence is bounded
+negative evidence and a short-show miss is only that encounter. No console capture
+rate, startup coverage, PID-reuse repair or initial replacement-within-minute claim
+follows. Records carry no recorder-generation provenance: before/after process,
+image and heartbeat checks do not authenticate which producer wrote an individual
+row. Existing callback, enumeration, identity and append-loss limits remain.
 
 ## Source and installed callers
 

@@ -6,4 +6,7 @@ description = "Diagnostic window and console observations with process and ances
 
 [dependencies]
 
+[dev-dependencies]
+lineup-storage = { git = "https://github.com/nestharus/lineup", rev = "1070a9119cbd39dc811346e42e8043d55a8affe3" }
+
 [workspace]

@@ -31,9 +31,7 @@
 //! accessible process enumeration can extend beyond it.
 
 mod census;
-mod ffi;
-mod procs;
-mod record;
+use winwatch::{ffi, procs, record};
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
