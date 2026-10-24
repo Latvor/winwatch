@@ -1,0 +1,28 @@
+name: process-starts
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+jobs:
+  process-starts:
+    if: ${{ github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test the process-start checker
+        run: python3 -B tools/test_process_start_check.py
+      - name: Test receiving event coverage
+        run: python3 -B tools/test_process_start_event.py
+      - name: Test independent process-review evidence
+        run: python3 -B tools/test_review_evidence_shards.py
+      - name: Qualify flag lookup bindings
+        run: python3 -B tools/test_flag_lookup.py
+      - name: Audit background launch paths
+        run: python3 -B tools/audit_background_starts.py
+      - name: Inspect every changed Python and Rust file
+        run: python3 -B tools/process_start_event.py

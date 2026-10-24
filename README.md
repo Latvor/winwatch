@@ -161,6 +161,12 @@ Command-line filtering is heuristic rather than a confidentiality guarantee. Unr
 arguments containing spaces, image paths and terminal captions can remain. Heartbeat presence and recording counters
 also do not prove fresh process liveness, successful persistence or complete window-hook coverage.
 
+## Process-start checks
+
+The receiving workflow checks Python and Rust process starts for windowless
+creation and explicit interpreter selection. See [the source-check guide](tools/PROCESS_STARTS.md)
+for local commands, evidence records and the limits of source inspection.
+
 ## Source lineage
 
 The crate was extracted with Git subtree history from the private `nestharus/machine-tools` repository, where its
