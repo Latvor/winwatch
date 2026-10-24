@@ -33,8 +33,9 @@ Memory fields are bytes converted from the kernel status fields' binary kB units
 shared pages can repeat across processes. Virtual size is address space, not committed or resident physical RAM.
 Anonymous RSS is not a private committed-memory measurement. `private_committed_bytes` is always null: these Linux
 fields do not establish Windows private committed bytes. Missing, duplicated, malformed, overflowing or unreadable
-memory stays null; a measured zero remains zero. The kernel documents these fields and their accounting limits in
-`Documentation/filesystems/proc.rst`.
+memory stays null; a measured zero remains zero. Oversized numeric fields are rejected individually before integer
+conversion, preserving other valid measurements; leading zeros do not change a value. The kernel documents these
+fields and their accounting limits in `Documentation/filesystems/proc.rst`.
 
 ## Proportional and private resident memory
 

@@ -60,6 +60,19 @@ def parse_stat(text, pid):
     return {"pid": pid, "parent": parent, "start": start, "comm": text[left + 2:right], "state": fields[0]}
 
 
+def kilobytes_to_bytes(value):
+    match = re.fullmatch(r"([0-9]+)\s+kB", value)
+    if match is None:
+        return None
+    # Bound conversion itself, including on Python versions with a decimal digit limit.
+    digits = match[1].lstrip("0") or "0"
+    maximum = (2**64 - 1) // 1024
+    if len(digits) > len(str(maximum)):
+        return None
+    size = int(digits)
+    return size * 1024 if size <= maximum else None
+
+
 def parse_status(text, pid):
     values = {}
     for line in text.splitlines():
@@ -71,9 +84,7 @@ def parse_status(text, pid):
     out = {}
     for key, name in MEMORY_FIELDS.items():
         found = values.get(key, [])
-        match = re.fullmatch(r"([0-9]+)\s+kB", found[0]) if len(found) == 1 else None
-        size = int(match[1]) * 1024 if match else None
-        out[name] = size if size is not None and size <= 2**64 - 1 else None
+        out[name] = kilobytes_to_bytes(found[0]) if len(found) == 1 else None
     return out
 
 
@@ -91,9 +102,7 @@ def parse_rollup(text):
     out = {}
     for key, name in ROLLUP_FIELDS.items():
         found = values.get(key, [])
-        match = re.fullmatch(r"([0-9]+)\s+kB", found[0]) if len(found) == 1 else None
-        size = int(match[1]) * 1024 if match else None
-        out[name] = size if size is not None and size <= 2**64 - 1 else None
+        out[name] = kilobytes_to_bytes(found[0]) if len(found) == 1 else None
     private = [out.pop("private_clean_bytes"), out.pop("private_dirty_bytes")]
     total = sum(private) if all(value is not None for value in private) else None
     out["private_resident_bytes"] = total if total is not None and total <= 2**64 - 1 else None
