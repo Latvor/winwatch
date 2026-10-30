@@ -1365,13 +1365,14 @@ mod tests {
             path: Some("old/chrome.exe".into()),
             cmdline: Some("old chrome arguments".into()),
             seen: 134_368_754_092_362_088,
-            gone,
+            gone: None,
         };
         let mut table = Table::default();
-        if gone.is_some() {
-            table.remember_dead(old, Instant::now());
-        } else {
-            table.alive.insert(old.pid, old);
+        table.alive.insert(old.pid, old);
+        if let Some(at) = gone {
+            table.update(&[], &HashMap::new(), at, &mut |_| {
+                panic!("an empty process snapshot must not read a process")
+            });
         }
         table
     }
