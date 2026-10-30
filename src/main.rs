@@ -507,6 +507,51 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
     }
 }
 
+/// The resident polling participant's cadence, cost and publication progress.
+struct Polling {
+    poll_ms: u64,
+    costs: Costs,
+    fill: Instant,
+    beat: Instant,
+}
+
+impl Polling {
+    fn new(poll_ms: u64) -> Self {
+        Self {
+            poll_ms,
+            costs: Costs {
+                polls: 0,
+                poll_us: 0,
+                fills: 0,
+                fill_us: 0,
+            },
+            fill: Instant::now(),
+            beat: Instant::now() - Duration::from_secs(HEARTBEAT_S),
+        }
+    }
+
+    fn run(mut self, shared: &Shared, dir: &Path, started: u64) {
+        loop {
+            let t0 = Instant::now();
+            if self.fill.elapsed() >= Duration::from_secs(FILL_S) {
+                poll(shared, Some(&snapshot()), false);
+                self.costs.fills += 1;
+                self.costs.fill_us += t0.elapsed().as_micros();
+                self.fill = Instant::now();
+            } else {
+                poll(shared, None, false);
+                self.costs.polls += 1;
+                self.costs.poll_us += t0.elapsed().as_micros();
+            }
+            if self.beat.elapsed() >= Duration::from_secs(HEARTBEAT_S) {
+                heartbeat(shared, dir, started, &self.costs);
+                self.beat = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(self.poll_ms).saturating_sub(t0.elapsed()));
+        }
+    }
+}
+
 fn run(poll_ms: u64, log_consoles: bool) -> i32 {
     let dir = home();
     if let Err(e) = fs::create_dir_all(&dir) {
@@ -545,34 +590,7 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
     let s = SHARED.get().expect("set");
     let started = now();
     poll(s, Some(&snapshot()), true);
-    std::thread::spawn(move || {
-        let mut c = Costs {
-            polls: 0,
-            poll_us: 0,
-            fills: 0,
-            fill_us: 0,
-        };
-        let mut fill = Instant::now();
-        let mut beat = Instant::now() - Duration::from_secs(HEARTBEAT_S);
-        loop {
-            let t0 = Instant::now();
-            if fill.elapsed() >= Duration::from_secs(FILL_S) {
-                poll(s, Some(&snapshot()), false);
-                c.fills += 1;
-                c.fill_us += t0.elapsed().as_micros();
-                fill = Instant::now();
-            } else {
-                poll(s, None, false);
-                c.polls += 1;
-                c.poll_us += t0.elapsed().as_micros();
-            }
-            if beat.elapsed() >= Duration::from_secs(HEARTBEAT_S) {
-                heartbeat(s, &dir, started, &c);
-                beat = Instant::now();
-            }
-            std::thread::sleep(Duration::from_millis(poll_ms).saturating_sub(t0.elapsed()));
-        }
-    });
+    std::thread::spawn(move || Polling::new(poll_ms).run(s, &dir, started));
     // SAFETY: the hook procedure lives for the process; this thread pumps its messages until the process ends.
     unsafe {
         let hook = SetWinEventHook(
