@@ -234,6 +234,14 @@ def python_sites(text):
     tree = ast.parse(text)
     imports, assignments, parameter_defaults = {}, {}, {}
     attribute_assignments = []
+    mutated_objects = set()
+
+    def invalidate_object(node):
+        while isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            mutated_objects.add(ast.unparse(node))
+            if isinstance(node, ast.Name):
+                break
+            node = node.value
 
     def bind(target, value=None):
         if target is None:
@@ -251,6 +259,8 @@ def python_sites(text):
             assignments.setdefault(ast.unparse(target), []).append(value)
             if isinstance(target, ast.Attribute):
                 attribute_assignments.append((target, value))
+            elif isinstance(target, ast.Subscript):
+                invalidate_object(target.value)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -295,6 +305,33 @@ def python_sites(text):
                 if default is not None:
                     parameter_defaults.setdefault(argument.arg, []).append(default)
                     assignments.setdefault(argument.arg, []).append(default)
+
+    # A write through an alias also changes the original container. Keep process
+    # discovery intact, but do not use its original contents as automatic proof.
+    while True:
+        previous = len(mutated_objects)
+        for name, values in assignments.items():
+            for value in values:
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    if ast.unparse(value) in mutated_objects:
+                        mutated_objects.add(name)
+                    if name in mutated_objects:
+                        invalidate_object(value)
+        if len(mutated_objects) == previous:
+            break
+
+    def mutable_input(node, seen=()):
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = ast.unparse(node)
+            if name in mutated_objects:
+                return True
+            if name in seen:
+                return False
+            if any(mutable_input(value, (*seen, name))
+                   for value in assignments.get(name, []) if value is not None):
+                return True
+        return node is not None and any(mutable_input(child, seen)
+                                        for child in ast.iter_child_nodes(node))
     def expanded_arguments(args):
         # Only literal sequences have a statically fixed length. Keep unknown
         # * expansions as markers, rather than guessing subsequent positions.
@@ -605,6 +642,9 @@ def python_sites(text):
             why = 'expanded process positional arguments are opaque; supply exact review evidence'
         if bare:
             why = 'bare Python selector: use sys.executable or an explicitly configured interpreter path'
+        elif any(mutable_input(expression) for expression in
+                 [node.func, *args, *(keyword.value for keyword in keywords)]):
+            why = 'mutable process input is changed; supply exact review evidence'
         out.append(Site(node.lineno, target, why, bare))
 
     for node in ast.walk(tree):

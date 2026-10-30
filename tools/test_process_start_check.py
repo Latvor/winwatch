@@ -80,6 +80,18 @@ class ProcessStartTests(unittest.TestCase):
     def bad(self, source):
         return [site for site in check.python_sites(source) if site.problem]
 
+    def test_mutated_launch_containers_cannot_keep_automatic_proof(self):
+        cases = [
+            "import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000000)\nstart.keywords['creationflags']=0\nstart()",
+            "import subprocess\nargv=['git']\nargv[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)",
+            "import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000000)\nkeywords=start.keywords\nkeywords['creationflags']=0\nstart()",
+            "import subprocess\nargv=['git']\nalias=argv\nalias[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)",
+        ]
+        for source in cases:
+            with self.subTest(source=source):
+                self.assertTrue(self.bad(source))
+        self.assertFalse(self.bad("import subprocess\nargv=['git']\nother=['x']\nother[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)"))
+
     def test_git_wait_terminates_a_slow_child_instead_of_waiting_forever(self):
         original_run = check.subprocess.run
 
