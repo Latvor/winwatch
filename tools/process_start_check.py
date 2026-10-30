@@ -297,6 +297,11 @@ def python_sites(text):
         elif isinstance(node, ast.Delete):
             for target in node.targets:
                 bind(target)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
+              node.func.attr in {'append', 'extend', 'insert', 'clear', 'pop', 'remove', 'sort',
+                                 'reverse', 'update', 'setdefault', 'popitem', '__setitem__',
+                                 '__delitem__', '__iadd__', '__imul__'}):
+            invalidate_object(node.func.value)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             positional = node.args.posonlyargs + node.args.args
             defaults = list(zip(positional[len(positional)-len(node.args.defaults):], node.args.defaults))
@@ -320,17 +325,22 @@ def python_sites(text):
         if len(mutated_objects) == previous:
             break
 
-    def mutable_input(node, seen=()):
+    def mutable_input(node, seen=(), command=False):
+        if command and isinstance(node, (ast.List, ast.Tuple)):
+            return any(mutable_input(item, seen, command=True) for item in
+                       argument_candidates(expanded_arguments(node.elts), 0))
+        if command and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return mutable_input(node.left, seen, command=True)
         if isinstance(node, (ast.Name, ast.Attribute)):
             name = ast.unparse(node)
             if name in mutated_objects:
                 return True
             if name in seen:
                 return False
-            if any(mutable_input(value, (*seen, name))
+            if any(mutable_input(value, (*seen, name), command=command)
                    for value in assignments.get(name, []) if value is not None):
                 return True
-        return node is not None and any(mutable_input(child, seen)
+        return node is not None and any(mutable_input(child, seen, command=command)
                                         for child in ast.iter_child_nodes(node))
     def expanded_arguments(args):
         # Only literal sequences have a statically fixed length. Keep unknown
@@ -642,8 +652,8 @@ def python_sites(text):
             why = 'expanded process positional arguments are opaque; supply exact review evidence'
         if bare:
             why = 'bare Python selector: use sys.executable or an explicitly configured interpreter path'
-        elif any(mutable_input(expression) for expression in
-                 [node.func, *args, *(keyword.value for keyword in keywords)]):
+        elif why is None and (mutable_input(node.func) or mutable_input(flag) or
+                              any(mutable_input(expression, command=True) for expression in selected)):
             why = 'mutable process input is changed; supply exact review evidence'
         out.append(Site(node.lineno, target, why, bare))
 

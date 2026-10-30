@@ -86,11 +86,17 @@ class ProcessStartTests(unittest.TestCase):
             "import subprocess\nargv=['git']\nargv[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)",
             "import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000000)\nkeywords=start.keywords\nkeywords['creationflags']=0\nstart()",
             "import subprocess\nargv=['git']\nalias=argv\nalias[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)",
+            "import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000000)\nstart.keywords.update(creationflags=0)\nstart()",
+            "import subprocess\nargv=['git']\nargv.__setitem__(0, 'python3.13')\nsubprocess.run(argv, creationflags=0x08000000)",
         ]
         for source in cases:
             with self.subTest(source=source):
                 self.assertTrue(self.bad(source))
         self.assertFalse(self.bad("import subprocess\nargv=['git']\nother=['x']\nother[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)"))
+        self.assertFalse(self.bad("import subprocess\nargv=['git']\nenv={}\nenv['VALUE']='python3.13'\nsubprocess.run(argv, env=env, creationflags=0x08000000)"))
+        self.assertFalse(self.bad("import subprocess\nargs=[]\nargs.append('--version')\nsubprocess.run(['git', *args], creationflags=0x08000000)"))
+        sites = self.bad("import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000008)\nstart.keywords.update(creationflags=0)\nstart()")
+        self.assertIn('defeats windowless launch', sites[0].problem)
 
     def test_git_wait_terminates_a_slow_child_instead_of_waiting_forever(self):
         original_run = check.subprocess.run
