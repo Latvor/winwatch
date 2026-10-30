@@ -34,8 +34,9 @@ mod census;
 use winwatch::{ffi, procs, record};
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -608,6 +609,32 @@ fn line_at(line: &str) -> Option<&str> {
     line.get(i..i + 24)
 }
 
+fn record_file_identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        creation: FileTime,
+        access: FileTime,
+        write: FileTime,
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
+    }
+    let mut info = FileInfo::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.volume, info.index_high, info.index_low))
+}
+
 fn recent_from(
     dir: &Path,
     at: u64,
@@ -627,18 +654,30 @@ fn recent_from(
     if consoles {
         files.extend(["consoles.jsonl.1".into(), "consoles.jsonl".into()]);
     }
+    // Keep every opened generation alive while collecting and reading the set.
+    // Normal File opens still allow the recorder's rename/delete operations.
+    let mut retained = Vec::new();
     for name in files {
         let path = dir.join(name);
-        let body = match fs::read_to_string(&path) {
-            Ok(body) => body,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(std::io::Error::new(
-                    error.kind(),
-                    format!("{}: {error}", path.display()),
-                ));
+        let entry = match File::open(&path) {
+            Ok(file) => {
+                let identity = record_file_identity(&file)?;
+                Some((file, identity))
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
         };
+        retained.push((path, entry));
+    }
+    for (path, entry) in &mut retained {
+        let Some((file, _)) = entry else { continue };
+        let mut body = String::new();
+        if let Err(error) = file.read_to_string(&mut body) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ));
+        }
         // The append writer terminates each record with a newline. A reader can catch an unfinished write.
         if !body.is_empty() && !body.ends_with('\n') {
             return Err(std::io::Error::new(
@@ -654,6 +693,23 @@ fn recent_from(
                 emit(line);
                 n += 1;
             }
+        }
+    }
+    for (path, entry) in &retained {
+        let current = match File::open(path) {
+            Ok(file) => Some(record_file_identity(&file)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ));
+            }
+        };
+        if current != entry.as_ref().map(|(_, identity)| *identity) {
+            return Err(std::io::Error::other(
+                "retained record files changed during read; retry after rotation",
+            ));
         }
     }
     Ok((n, since))
@@ -855,6 +911,35 @@ mod tests {
             true,
             emit,
         )
+    }
+
+    #[test]
+    fn recent_refuses_rotation_during_a_retained_history_read() {
+        for (name, keep) in [("windows.jsonl", WINDOW_GENERATIONS), ("consoles.jsonl", 1)] {
+            let fixture = Fixture::new(&format!("recent-rotation-{name}"));
+            let row = |id: u32| format!("{{\"at\":\"1970-01-01T00:30:00.000Z\",\"id\":{id}}}\n");
+            for k in 1..=keep {
+                fs::write(fixture.0.join(format!("{name}.{k}")), row(k)).unwrap();
+            }
+            fs::write(fixture.0.join(name), row(0)).unwrap();
+            let mut rotated = false;
+            let result = completion_read(&fixture.0, |_| {
+                if !rotated {
+                    roll_files(&fixture.0, name, keep).unwrap();
+                    fs::write(
+                        fixture.0.join(name),
+                        "{\"at\":\"1970-01-02T00:00:00.000Z\"}\n",
+                    )
+                    .unwrap();
+                    rotated = true;
+                }
+            });
+            assert!(rotated);
+            assert!(
+                result.is_err(),
+                "{name}: rotation cannot be a successful history read"
+            );
+        }
     }
 
     #[test]

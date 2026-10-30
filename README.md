@@ -19,6 +19,11 @@ Recorder and read commands reject unknown, repeated, missing-value and malformed
 before opening records or attempting resident admission. Only an absent option receives its default. Valid polling
 intervals retain the 20–5000 ms clamp; `recent --minutes 0` and large unsigned intervals remain accepted.
 
+`recent` retains at most seven read handles and checks their file identities against the named streams before
+reporting success. Rotation, replacement, or a stream appearing or disappearing during the read causes exit 1
+and a retry message. Records already printed before a failure are partial output. This detects changes in the
+retained file set; it does not make appends or the query atomic, and it never repairs or locks the recorder's files.
+
 ### Reading a process census
 
 The Windows `--image` limit is 260 UTF-16 code units, rather than UTF-8 bytes. Non-ASCII basenames within that limit are accepted; ASCII case-insensitive exact matching and the existing character/path restrictions still apply.
