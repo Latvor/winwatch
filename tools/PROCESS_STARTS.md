@@ -8,9 +8,51 @@ executing it. A separate audit covers all tracked Rust files under `src` and
 Run the readers locally with:
 
 ```sh
+cargo build --locked --offline --release --bin winwatch-source-lexer
 python -B tools/process_start_check.py --base origin/main
 python -B tools/audit_background_starts.py
 ```
+
+Rust source inspection uses the finite `winwatch-source-lexer` helper built in
+this checkout's `target/release` directory (`.exe` on Windows). It is portable
+and consumes only the supplied source on stdin. It does not run a recorder or
+inspect operating processes. No installed or PATH provider is selected and the
+reader does not build on demand. A missing helper, failed invocation or malformed
+response refuses inspection. Build from the unchanged package manifest/lockfile
+through the normal dependency and resource workflow; an offline build requires
+the pinned graph to be available already.
+
+The existing Python AST analysis and Rust candidate/argument/literal analysis
+remain in the reader. Python supplies its own Unicode `\s`, `\w` and `\d`
+classifications per character to the native lexical producer, preserving the
+receiving interpreter's Unicode version. The helper returns ordered character
+spans and string markers; Python slices the original text, preserving raw
+spellings and Unicode character offsets. It skips comments, handles nested block
+comments and hashed raw strings, and retains the existing unclosed-input refusals.
+This is a lexical source check, not a Rust compiler.
+
+The private versioned stdin protocol has an eight-byte `WSLXRQ1`/LF header, a
+little-endian u64 character count, then one u32 code point and one classification
+byte per character (space=1, word=2, decimal=4). The response has `WSLXRS1`/LF,
+the source character count, token count, and u64 start/end plus a 0/1 string marker
+per token. Exact lengths, source count, marker values and ordered nonempty spans
+are checked before any candidates are accepted. This protocol carries source
+only and supplies no operating authority or provider provenance.
+
+Focused controls after the normal helper build are:
+
+```sh
+python -B tools/test_native_source_adapter.py
+python -B tools/test_native_source_lexer.py
+```
+
+The adapter tests use synthetic responses and do not launch the helper. Native
+parity tests use the actual source-built helper against retained authored
+token/Site expectations, the prior test-only lexical oracle, Unicode and malformed
+inputs, and deterministic mixed-source cases. Rust unit tests are also available
+through the normal package test graph with `cargo test --locked --offline --release
+--lib source_lexer::tests`. That command includes the existing development graph;
+it does not waive dependency or resource qualification.
 
 `--all` selects every tracked Python and Rust source. Changed-file inspection
 includes untracked, staged and unstaged sources, case-variant extensions and

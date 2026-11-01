@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -670,41 +671,60 @@ def python_sites(text):
     return sorted(set(out), key=lambda site: (site.line, site.kind))
 
 
-# Keep token offsets while discarding comments and string contents. Raw strings
-# and nested block comments matter: test fixtures often contain launch examples.
-RUST_TOKEN = re.compile(r'''(?P<space>\s+)|(?P<line>//[^\n]*)|(?P<block>/\*)|(?P<raw>(?:br|cr|r)(?P<hash>\#*)")|(?P<string>b?"(?:\\.|[^"\\])*")|(?P<char>'(?:\\.|[^'\\])')|(?P<word>[A-Za-z_]\w*|0x[\da-fA-F_]+|\d[\d_]*)|(?P<punct>::|->|.)''', re.S)
+# Character classification stays with the receiving CPython Unicode database;
+# the source-built native lexer owns scanning, comments and literal boundaries.
+RUST_CLASSES = tuple(re.compile(pattern) for pattern in (r'\s', r'\w', r'\d'))
+RUST_REQUEST = b'WSLXRQ1\n'
+RUST_RESPONSE = b'WSLXRS1\n'
 
 
 RUST_ESCAPE = re.compile(r'''\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|\n[ \t\r\n]*|[nrt0\\'"])''')
 
 
 def rust_tokens(text):
-    out, offset = [], 0
-    while offset < len(text):
-        match = RUST_TOKEN.match(text, offset)
-        if not match:
-            raise ValueError('cannot tokenize Rust source')
-        kind, value, start = match.lastgroup, match.group(), offset
-        offset = match.end()
-        if kind == 'block':
-            depth = 1
-            while depth:
-                end = re.search(r'/\*|\*/', text[offset:])
-                if not end:
-                    raise ValueError('unclosed Rust block comment')
-                depth += 1 if end.group() == '/*' else -1
-                offset += end.end()
-            continue
-        if kind == 'raw':
-            end = text.find('"' + match.group('hash'), offset)
-            if end < 0:
-                raise ValueError('unclosed Rust raw string')
-            offset = end + 1 + len(match.group('hash'))
-            out.append(('<string>', start, text[start:offset]))
-        elif kind in ('string', 'char'):
-            out.append(('<string>', start, value))
-        elif kind not in ('space', 'line'):
-            out.append((value, start, value))
+    """Receive character spans from this checkout's portable native lexer.
+
+    No installed/PATH provider, on-demand build or Python-lexer fallback is
+    selected. Failure is a refusal, never an empty successful inspection.
+    """
+    executable = Path(__file__).resolve().parents[1] / 'target/release' / (
+        'winwatch-source-lexer.exe' if sys.platform == 'win32' else 'winwatch-source-lexer')
+    request = bytearray(RUST_REQUEST + struct.pack('<Q', len(text)))
+    for character in text:
+        classes = sum(1 << index for index, pattern in enumerate(RUST_CLASSES)
+                      if pattern.fullmatch(character))
+        request.extend(struct.pack('<IB', ord(character), classes))
+    try:
+        result = subprocess.run([str(executable)], input=request,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=60, check=True,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.CalledProcessError as error:
+        message = (error.stderr or b'').decode('utf-8', errors='replace').strip()
+        if error.returncode == 1 and message in (
+                'unclosed Rust block comment', 'unclosed Rust raw string'):
+            raise ValueError(message) from error
+        raise ValueError(f'native Rust tokenizer failed ({error.returncode}): {message}') from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f'cannot run source-built Rust tokenizer {executable}: {error}') from error
+    return rust_token_spans(text, result.stdout)
+
+
+def rust_token_spans(text, response):
+    """Validate one complete native response and slice exact original spelling."""
+    if len(response) < 24 or response[:8] != RUST_RESPONSE:
+        raise ValueError('invalid native Rust tokenizer response header')
+    source_len, count = struct.unpack_from('<QQ', response, 8)
+    if source_len != len(text) or count > source_len or len(response) != 24 + count * 17:
+        raise ValueError('invalid native Rust tokenizer response length')
+    out, previous = [], 0
+    for index in range(count):
+        start, end, string = struct.unpack_from('<QQB', response, 24 + index * 17)
+        if not previous <= start < end <= source_len or string not in (0, 1):
+            raise ValueError('invalid native Rust tokenizer span')
+        literal = text[start:end]
+        out.append(('<string>' if string else literal, start, literal))
+        previous = end
     return out
 
 
