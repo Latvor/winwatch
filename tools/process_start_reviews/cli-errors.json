@@ -1,0 +1,28 @@
+[
+  {
+    "path": "tests/cli_errors.rs",
+    "line": 26,
+    "kind": "Rust Command::new",
+    "sha256": "85bc6b7fa6b9f746a5df392a42c5cc65680b280741eacc6393e775dff00bda05",
+    "reason": "Cargo supplies the built Winwatch recorder path to this Windows integration test. The direct command sets CREATE_NO_WINDOW before output collection.",
+    "evidence": [
+      {
+        "path": "Cargo.toml",
+        "sha256": "dce3e7ace741ea96087cee02909659cf95f574a08b1498bd9508eb0f116fb426"
+      }
+    ]
+  },
+  {
+    "path": "tests/cli_errors.rs",
+    "line": 30,
+    "kind": "Rust output",
+    "sha256": "85bc6b7fa6b9f746a5df392a42c5cc65680b280741eacc6393e775dff00bda05",
+    "reason": "The Windows test collects the selected recorder with CREATE_NO_WINDOW and points WINWATCH_HOME at its own temporary fixture.",
+    "evidence": [
+      {
+        "path": "Cargo.toml",
+        "sha256": "dce3e7ace741ea96087cee02909659cf95f574a08b1498bd9508eb0f116fb426"
+      }
+    ]
+  }
+]
