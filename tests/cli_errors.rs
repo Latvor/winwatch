@@ -75,6 +75,16 @@ fn an_unreadable_history_is_reported() {
 }
 
 #[test]
+fn a_history_open_failure_names_the_stream() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("windows.jsonl")).unwrap();
+    let output = fixture.run("recent");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("windows.jsonl"));
+}
+
+
+#[test]
 fn a_missing_history_is_empty() {
     let fixture = Fixture::new();
     assert!(fixture.run("recent").status.success());

@@ -653,6 +653,11 @@ fn record_file_identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
     Ok((info.volume, info.index_high, info.index_low))
 }
 
+fn record_read_error(path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+
 fn recent_from(
     dir: &Path,
     at: u64,
@@ -679,23 +684,20 @@ fn recent_from(
         let path = dir.join(name);
         let entry = match File::open(&path) {
             Ok(file) => {
-                let identity = record_file_identity(&file)?;
+                let identity = record_file_identity(&file)
+                    .map_err(|error| record_read_error(&path, error))?;
                 Some((file, identity))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+            Err(error) => return Err(record_read_error(&path, error)),
         };
         retained.push((path, entry));
     }
     for (path, entry) in &mut retained {
         let Some((file, _)) = entry else { continue };
         let mut body = String::new();
-        if let Err(error) = file.read_to_string(&mut body) {
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!("{}: {error}", path.display()),
-            ));
-        }
+        file.read_to_string(&mut body)
+            .map_err(|error| record_read_error(path, error))?;
         // The append writer terminates each record with a newline. A reader can catch an unfinished write.
         if !body.is_empty() && !body.ends_with('\n') {
             return Err(std::io::Error::new(
@@ -715,14 +717,9 @@ fn recent_from(
     }
     for (path, entry) in &retained {
         let current = match File::open(path) {
-            Ok(file) => Some(record_file_identity(&file)?),
+            Ok(file) => Some(record_file_identity(&file).map_err(|e| record_read_error(path, e))?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(std::io::Error::new(
-                    error.kind(),
-                    format!("{}: {error}", path.display()),
-                ));
-            }
+            Err(error) => return Err(record_read_error(path, error)),
         };
         if current != entry.as_ref().map(|(_, identity)| *identity) {
             return Err(std::io::Error::other(
