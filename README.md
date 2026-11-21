@@ -186,7 +186,7 @@ also do not prove fresh process liveness, successful persistence or complete win
 The receiving workflow checks Python and Rust process starts for windowless
 creation and explicit interpreter selection. Rust inspection uses the portable,
 source-only `winwatch-source-lexer` binary built from this checkout with
-`cargo build --locked --offline --release --bin winwatch-source-lexer`.
+`cargo build --locked --offline --release --manifest-path tools/source-lexer/Cargo.toml --target-dir target/source-lexer`.
 See [the source-check guide](tools/PROCESS_STARTS.md)
 for local commands, evidence records and the limits of source inspection.
 

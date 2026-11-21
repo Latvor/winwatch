@@ -26,7 +26,7 @@ class NativeSourceAdapterTests(unittest.TestCase):
             check.rust_tokens(source)
         args, options = run.call_args
         executable, = args[0]
-        self.assertEqual(Path(executable).parent, Path(check.__file__).resolve().parents[1] / 'target/release')
+        self.assertEqual(Path(executable).parent, Path(check.__file__).resolve().parents[1] / 'target/source-lexer/release')
         self.assertEqual(Path(executable).stem, 'winwatch-source-lexer')
         self.assertEqual(options['timeout'], 60)
         self.assertTrue(options['check'])

@@ -1,6 +1,9 @@
 //! Finite source-only lexer for the Python process-start checker; no OS probes.
 use std::io::{self, Read, Write};
-use winwatch::source_lexer::{decode_request, encode_response, tokenize};
+#[path = "../source_lexer.rs"]
+mod source_lexer;
+
+use source_lexer::{decode_request, encode_response, tokenize};
 
 fn run() -> Result<(), (i32, String)> {
     if std::env::args_os().len() != 1 {

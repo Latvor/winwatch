@@ -8,19 +8,19 @@ executing it. A separate audit covers all tracked Rust files under `src` and
 Run the readers locally with:
 
 ```sh
-cargo build --locked --offline --release --bin winwatch-source-lexer
+cargo build --locked --offline --release --manifest-path tools/source-lexer/Cargo.toml --target-dir target/source-lexer
 python -B tools/process_start_check.py --base origin/main
 python -B tools/audit_background_starts.py
 ```
 
 Rust source inspection uses the finite `winwatch-source-lexer` helper built in
-this checkout's `target/release` directory (`.exe` on Windows). It is portable
+this checkout's `target/source-lexer/release` directory (`.exe` on Windows). It is portable
 and consumes only the supplied source on stdin. It does not run a recorder or
 inspect operating processes. No installed or PATH provider is selected and the
 reader does not build on demand. A missing helper, failed invocation or malformed
-response refuses inspection. Build from the unchanged package manifest/lockfile
-through the normal dependency and resource workflow; an offline build requires
-the pinned graph to be available already.
+response refuses inspection. Run the build from the repository root. The lexer
+manifest compiles the shared source without external dependencies. Its explicit
+target directory keeps the output at the path used by the receiving checker.
 
 The existing Python AST analysis and Rust candidate/argument/literal analysis
 remain in the reader. Python supplies its own Unicode `\s`, `\w` and `\d`

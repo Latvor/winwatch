@@ -15,7 +15,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Build portable source lexer
-        run: cargo build --locked --release --bin winwatch-source-lexer
+        run: cargo build --locked --offline --release --manifest-path tools/source-lexer/Cargo.toml --target-dir target/source-lexer
       - name: Test native lexer receiving and source parity
         run: |
           python3 -B tools/test_native_source_adapter.py

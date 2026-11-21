@@ -1,6 +1,6 @@
 """Native parity against retained behavior and authored adverse source inputs.
 
-Build the normal package's winwatch-source-lexer binary in release mode first.
+Build the standalone release lexer using the command in PROCESS_STARTS.md.
 The regex below is the retained pre-migration oracle, used only by tests.
 """
 from dataclasses import asdict
