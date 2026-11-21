@@ -687,7 +687,7 @@ def rust_tokens(text):
     No installed/PATH provider, on-demand build or Python-lexer fallback is
     selected. Failure is a refusal, never an empty successful inspection.
     """
-    executable = Path(__file__).resolve().parents[1] / 'target/source-lexer/release' / (
+    executable = Path(__file__).resolve().parents[1] / 'target/source-lexer/bin' / (
         'winwatch-source-lexer.exe' if sys.platform == 'win32' else 'winwatch-source-lexer')
     request = bytearray(RUST_REQUEST + struct.pack('<Q', len(text)))
     for character in text:
