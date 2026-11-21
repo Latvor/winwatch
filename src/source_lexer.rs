@@ -35,7 +35,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<Vec<Unit>, &'static str> {
         return Err("invalid Rust tokenizer request length");
     }
     bytes[16..]
-        .chunks_exact(5)
+        .chunks(5)
         .map(|part| {
             let code = u32::from_le_bytes(part[..4].try_into().unwrap());
             let classes = part[4];
