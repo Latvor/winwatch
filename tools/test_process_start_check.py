@@ -93,10 +93,53 @@ class ProcessStartTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertTrue(self.bad(source))
         self.assertFalse(self.bad("import subprocess\nargv=['git']\nother=['x']\nother[0]='python3.13'\nsubprocess.run(argv, creationflags=0x08000000)"))
-        self.assertFalse(self.bad("import subprocess\nargv=['git']\nenv={}\nenv['VALUE']='python3.13'\nsubprocess.run(argv, env=env, creationflags=0x08000000)"))
         self.assertFalse(self.bad("import subprocess\nargs=[]\nargs.append('--version')\nsubprocess.run(['git', *args], creationflags=0x08000000)"))
         sites = self.bad("import functools, subprocess\nstart=functools.partial(subprocess.run, ['git'], creationflags=0x08000008)\nstart.keywords.update(creationflags=0)\nstart()")
         self.assertIn('defeats windowless launch', sites[0].problem)
+
+    def test_mutated_environment_keeps_the_same_direct_and_partial_launch_site(self):
+        setup = ("import subprocess\nfrom functools import partial as bind\n"
+                 "argv = ['git']\nenv = {}\nenv['VALUE'] = 'python3.13'\n")
+        args = "argv, env=env, creationflags=0x08000000"
+        calls = [
+            f"subprocess.run({args})",
+            f"start = bind(subprocess.run, {args})\nstart()",
+            f"bind(subprocess.run, {args})()",
+            "inner = bind(*(subprocess.run, argv), env=env)\n"
+            "start = bind(inner, creationflags=0x08000000)\nstart()",
+            f"start = bind(subprocess.run, {args}) if choice else bind(subprocess.run, {args})\nstart()",
+        ]
+        for call in calls:
+            with self.subTest(call=call):
+                source = setup + call
+                self.assertEqual(check.python_sites(source),
+                                 [check.Site(len(source.splitlines()), 'subprocess.run', None)])
+
+    def test_mutated_partial_inputs_follow_effective_arguments(self):
+        setup = ("import subprocess\nfrom functools import partial\nfrom types import SimpleNamespace\n"
+                 "argv = ['git']\nargv[0] = 'python.exe'\n"
+                 "options = SimpleNamespace()\noptions.image = 'git'\noptions.flags = 0x08000000\n"
+                 "options.__dict__.update(image='python.exe', flags=0)\n"
+                 "start = partial(subprocess.run, args=argv, executable=options.image, "
+                 "creationflags=options.flags)\n")
+        safe = "args=['git'], executable='git', creationflags=0x08000000"
+        for call, reason in [
+            (f"start({safe})", None),
+            ("start(executable='git', creationflags=0x08000000)", 'mutable process input'),
+            ("start(args=['git'], creationflags=0x08000000)", 'mutable process input'),
+            ("start(args=['git'], executable='git')", 'mutable process input'),
+            ("quiet = partial(start, creationflags=0x08000000)\nalias = quiet\n"
+             "kw = alias.keywords\nkw.update(creationflags=0)\nquiet(args=['git'], executable='git')",
+             'mutable process input'),
+        ]:
+            with self.subTest(call=call):
+                source = setup + call
+                site, = check.python_sites(source)
+                self.assertEqual((site.line, site.kind), (len(source.splitlines()), 'subprocess.run'))
+                if reason is None:
+                    self.assertIsNone(site.problem)
+                else:
+                    self.assertIn(reason, site.problem)
 
     def test_git_wait_terminates_a_slow_child_instead_of_waiting_forever(self):
         original_run = check.subprocess.run

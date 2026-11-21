@@ -326,23 +326,27 @@ def python_sites(text):
         if len(mutated_objects) == previous:
             break
 
-    def mutable_input(node, seen=(), command=False):
-        if command and isinstance(node, (ast.List, ast.Tuple)):
-            return any(mutable_input(item, seen, command=True) for item in
-                       argument_candidates(expanded_arguments(node.elts), 0))
-        if command and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return mutable_input(node.left, seen, command=True)
-        if isinstance(node, (ast.Name, ast.Attribute)):
-            name = ast.unparse(node)
-            if name in mutated_objects:
-                return True
-            if name in seen:
+    def mutable_input(node, *, command=False, exclude=()):
+        def changed(node, seen):
+            if node is None or node in exclude:
                 return False
-            if any(mutable_input(value, (*seen, name), command=command)
-                   for value in assignments.get(name, []) if value is not None):
-                return True
-        return node is not None and any(mutable_input(child, seen, command=command)
-                                        for child in ast.iter_child_nodes(node))
+            if command and isinstance(node, (ast.List, ast.Tuple)):
+                return any(changed(item, seen) for item in
+                           argument_candidates(expanded_arguments(node.elts), 0))
+            if command and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                return changed(node.left, seen)
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                name = ast.unparse(node)
+                if name in mutated_objects:
+                    return True
+                if name in seen:
+                    return False
+                if any(changed(value, (*seen, name)) for value in assignments.get(name, [])):
+                    return True
+            return any(changed(child, seen) for child in ast.iter_child_nodes(node))
+
+        return changed(node, ())
+
     def expanded_arguments(args):
         # Only literal sequences have a statically fixed length. Keep unknown
         # * expansions as markers, rather than guessing subsequent positions.
@@ -516,6 +520,16 @@ def python_sites(text):
                     return bindings
         return [node]
 
+    def mutable_callable(node):
+        # The merged call checks the effective program and flags for each binding.
+        # Skip its bound operands here, while following the callable and its aliases.
+        bound = set()
+        for binding in callable_bindings(node):
+            args, keywords = partial_arguments(binding)
+            bound.update(args)
+            bound.update(keywords)
+        return mutable_input(node, exclude=bound)
+
     out = []
 
     def command_literals(node, seen=()):
@@ -653,8 +667,9 @@ def python_sites(text):
             why = 'expanded process positional arguments are opaque; supply exact review evidence'
         if bare:
             why = 'bare Python selector: use sys.executable or an explicitly configured interpreter path'
-        elif why is None and (mutable_input(node.func) or mutable_input(flag) or
-                              any(mutable_input(expression, command=True) for expression in selected)):
+        elif why is None and mutated_objects and (
+                mutable_callable(node.func) or mutable_input(flag) or
+                any(mutable_input(expression, command=True) for expression in selected)):
             why = 'mutable process input is changed; supply exact review evidence'
         out.append(Site(node.lineno, target, why, bare))
 
