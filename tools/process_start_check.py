@@ -326,6 +326,16 @@ def python_sites(text):
         if len(mutated_objects) == previous:
             break
 
+    def has_first_argument(node, seen=()):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return any(not isinstance(item, ast.Starred) for item in expanded_arguments(node.elts))
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            return False
+        name = ast.unparse(node)
+        values = assignments.get(name, ())
+        return (name not in seen and name not in mutated_objects and bool(values)
+                and all(has_first_argument(value, (*seen, name)) for value in values))
+
     def mutable_input(node, *, command=False, exclude=()):
         def changed(node, seen):
             if node is None or node in exclude:
@@ -334,7 +344,8 @@ def python_sites(text):
                 return any(changed(item, seen) for item in
                            argument_candidates(expanded_arguments(node.elts), 0))
             if command and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-                return changed(node.left, seen)
+                return changed(node.left, seen) or (
+                    not has_first_argument(node.left) and changed(node.right, seen))
             if isinstance(node, (ast.Name, ast.Attribute)):
                 name = ast.unparse(node)
                 if name in mutated_objects:
@@ -486,20 +497,15 @@ def python_sites(text):
                 return flag_number(node.args[1].value, seen)
         return None
 
-    def partial_arguments(node, seen=()):
-        if node is None:
-            return [], []
-        name = ast.unparse(node)
-        if name in seen:
-            return [], []
-        if name in assignments and len(assignments[name]) == 1:
-            return partial_arguments(assignments[name][0], (*seen, name))
-        if isinstance(node, ast.Call) and 'functools.partial' in possible_targets(node.func) and node.args:
+    def partial_bindings(node, seen=()):
+        if node not in seen and isinstance(node, ast.Call) and (
+                'functools.partial' in possible_targets(node.func)):
             bound = expanded_arguments(node.args)
             if bound:
-                args, keywords = partial_arguments(bound[0], seen)
-                return args + bound[1:], keywords + node.keywords
-        return [], []
+                return [(origin, args + bound[1:], keywords + node.keywords)
+                        for inner in callable_bindings(bound[0])
+                        for origin, args, keywords in partial_bindings(inner, (*seen, node))]
+        return [(node, [], [])]
 
     def callable_bindings(node, seen=()):
         # Inspect each default's bound arguments independently. Concatenating
@@ -525,9 +531,9 @@ def python_sites(text):
         # Skip its bound operands here, while following the callable and its aliases.
         bound = set()
         for binding in callable_bindings(node):
-            args, keywords = partial_arguments(binding)
-            bound.update(args)
-            bound.update(keywords)
+            for _, args, keywords in partial_bindings(binding):
+                bound.update(args)
+                bound.update(keywords)
         return mutable_input(node, exclude=bound)
 
     out = []
@@ -601,7 +607,7 @@ def python_sites(text):
                     out.append(ast.keyword(arg=None, value=value))
         return out
 
-    def inspect_call(node, target, ambiguous, binding):
+    def inspect_call(node, target, ambiguous, bound_args, bound_keywords):
         module, _, leaf = target.rpartition('.')
         is_start = process_api(target)
         # Dynamic lookup or wildcard imports of process APIs cannot silently
@@ -619,9 +625,8 @@ def python_sites(text):
             return
         # A partial prepends positional arguments and merges keyword defaults.
         # Use the resulting call for both command selection and FFI flag slots.
-        args, keywords = partial_arguments(binding)
-        args = expanded_arguments(args + node.args)
-        keywords = expanded_keywords(keywords + node.keywords)
+        args = expanded_arguments(bound_args + node.args)
+        keywords = expanded_keywords(bound_keywords + node.keywords)
         flag = next((item.value for item in reversed(keywords) if item.arg == 'creationflags'), None)
         layout = native_layout(leaf)
         flag_index = layout[2] if layout else 5
@@ -649,6 +654,9 @@ def python_sites(text):
         # defaults are merged before the call's own keywords, so the last value
         # is the actual override. Inspect it as well as literal command text.
         executable = next((k.value for k in reversed(keywords) if k.arg == 'executable'), None)
+        executables = [executable]
+        if module == 'subprocess' and leaf in {'Popen', 'run', 'call', 'check_call', 'check_output'}:
+            executables.extend(argument_candidates(args, 2))
         if layout:
             applications = argument_candidates(args, layout[0]) or [None]
             selected = applications + (argument_candidates(args, layout[1])
@@ -656,7 +664,7 @@ def python_sites(text):
             bare = any(native_interpreter(literal) for expression in selected
                        for literal in command_literals(expression))
         else:
-            selected = commands + [executable]
+            selected = commands + executables
             # String command lines can quote their first image. Use the same
             # Windows token rule as native starts, rather than matching a quote.
             bare = any(native_interpreter(literal) for expression in selected
@@ -678,8 +686,9 @@ def python_sites(text):
             targets = possible_targets(node.func)
             for target in sorted(targets):
                 for binding in callable_bindings(node.func):
-                    if target in possible_targets(binding):
-                        inspect_call(node, target, len(targets) > 1, binding)
+                    for origin, args, keywords in partial_bindings(binding):
+                        if target in possible_targets(origin):
+                            inspect_call(node, target, len(targets) > 1, args, keywords)
         if isinstance(node, ast.ImportFrom) and node.module in ('subprocess', 'os', 'asyncio', 'asyncio.subprocess'):
             if any(alias.name == '*' for alias in node.names):
                 out.append(Site(node.lineno, 'wildcard process API', 'import the process API explicitly'))

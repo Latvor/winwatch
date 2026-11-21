@@ -141,6 +141,41 @@ class ProcessStartTests(unittest.TestCase):
                 else:
                     self.assertIn(reason, site.problem)
 
+    def test_partial_checks_positional_executable_and_contributing_command_inputs(self):
+        preamble = "import subprocess\nfrom functools import partial\n"
+        cases = [
+            ("options = {'image': 'authored-a.exe'}\n"
+             "options['image'] = 'authored-b.exe'\n"
+             "start = partial(subprocess.Popen, ['authored-a.exe'], -1, options['image'], "
+             "creationflags=0x08000000)\nstart()", True),
+            ("prefix = []\nargs = ['authored-a.exe']\nargs[0] = 'authored-b.exe'\n"
+             "start = partial(subprocess.run, prefix + args, creationflags=0x08000000)\nstart()", True),
+            ("prefix = ['authored-a.exe']\nargs = ['--one']\nargs[0] = '--two'\n"
+             "start = partial(subprocess.run, prefix + args, creationflags=0x08000000)\nstart()", False),
+            ("parts = {'end': 'a.exe'}\nparts['end'] = 'b.exe'\n"
+             "start = partial(subprocess.run, ['authored-a.exe'], "
+             "executable='authored-' + parts['end'], creationflags=0x08000000)\nstart()", True),
+        ]
+        for body, changed in cases:
+            with self.subTest(body=body):
+                site, = check.python_sites(preamble + body)
+                if changed:
+                    self.assertIn('mutable process input', site.problem)
+                else:
+                    self.assertIsNone(site.problem)
+
+    def test_nested_conditional_partial_keeps_effective_arguments_separate(self):
+        preamble = ("import subprocess\nfrom functools import partial\n"
+                    "env = {}\nenv['LANG'] = 'en'\n")
+        body = ("inner = partial(subprocess.run, env=env) if choice else subprocess.run\n"
+                "start = partial(inner, creationflags=0x08000000)\nstart(['authored.exe'])")
+        self.assertEqual(self.bad(preamble + body), [])
+
+        alternatives = ("inner = partial(subprocess.run, creationflags=0x08000000) if choice else "
+                        "partial(subprocess.run, creationflags=0)\n"
+                        "start = partial(inner, env=env)\nstart(['authored.exe'])")
+        self.assertTrue(self.bad(preamble + alternatives))
+
     def test_git_wait_terminates_a_slow_child_instead_of_waiting_forever(self):
         original_run = check.subprocess.run
 
