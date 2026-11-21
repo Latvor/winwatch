@@ -169,12 +169,77 @@ class ProcessStartTests(unittest.TestCase):
                     "env = {}\nenv['LANG'] = 'en'\n")
         body = ("inner = partial(subprocess.run, env=env) if choice else subprocess.run\n"
                 "start = partial(inner, creationflags=0x08000000)\nstart(['authored.exe'])")
-        self.assertEqual(self.bad(preamble + body), [])
+        self.assertEqual(check.python_sites(preamble + body),
+                         [check.Site(len((preamble + body).splitlines()), 'subprocess.run', None)])
 
         alternatives = ("inner = partial(subprocess.run, creationflags=0x08000000) if choice else "
                         "partial(subprocess.run, creationflags=0)\n"
                         "start = partial(inner, env=env)\nstart(['authored.exe'])")
-        self.assertTrue(self.bad(preamble + alternatives))
+        sites = check.python_sites(preamble + alternatives)
+        self.assertEqual({(site.line, site.kind) for site in sites},
+                         {(len((preamble + alternatives).splitlines()), 'subprocess.run')})
+        self.assertEqual({site.problem for site in sites},
+                         {None, 'CREATE_NO_WINDOW is missing or delegated; supply exact review evidence'})
+
+    def test_partial_discovery_keeps_imports_defaults_and_assignments(self):
+        cases = [
+            ("from functools import partial\n"
+             "def dispatch(record_only):\n"
+             "    from subprocess import run as action\n"
+             "    if record_only:\n"
+             "        action = print\n"
+             "    start = partial(action)\n"
+             "    start(['authored.exe'])"),
+            ("import subprocess\nfrom functools import partial\n"
+             "def dispatch(record_only, action=print):\n"
+             "    if not record_only:\n"
+             "        action = subprocess.run\n"
+             "    start = partial(action)\n"
+             "    start(['authored.exe'])"),
+        ]
+        for source in cases:
+            with self.subTest(source=source):
+                site, = check.python_sites(source)
+                self.assertEqual((site.line, site.kind), (len(source.splitlines()), 'subprocess.run'))
+                self.assertIn('CREATE_NO_WINDOW is missing', site.problem)
+
+    def test_scalar_images_and_argument_prefixes_use_distinct_mutation_rules(self):
+        preamble = ("import subprocess\nfrom functools import partial\n"
+                    "tail = ['one.exe']\ntail[0] = 'two.exe'\n"
+                    "options = {'label': '--one'}\noptions['label'] = '--two'\n")
+        cases = [
+            ("images = ['unused.exe'] + tail\n"
+             "start = partial(subprocess.Popen, ['authored.exe'], -1, images[1], creationflags=0x08000000)\n"
+             "start()", 'mutable process input'),
+            ("images = ('unused.exe', options['label'])\n"
+             "start = partial(subprocess.run, ['authored.exe'], executable=images[1], creationflags=0x08000000)\n"
+             "start()", 'mutable process input'),
+            ("start = partial(subprocess.run, ['authored.exe'] + ['--mode'] + tail, creationflags=0x08000000)\n"
+             "start()", None),
+            ("start = partial(subprocess.run, 'authored.exe --label ' + options['label'], creationflags=0x08000000)\n"
+             "start()", None),
+            ("start = partial(subprocess.run, [] + ['py.exe'], creationflags=0x08000000)\n"
+             "start()", 'bare Python selector'),
+            ("start = partial(subprocess.run, [] + [*inputs], creationflags=0x08000000)\n"
+             "start()", 'expanded process positional arguments'),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                source = preamble + body
+                site, = check.python_sites(source)
+                self.assertEqual(site.line, len(source.splitlines()))
+                if expected is None:
+                    self.assertIsNone(site.problem)
+                else:
+                    self.assertIn(expected, site.problem)
+
+    def test_partial_positional_placeholder_requires_review_before_slot_proof(self):
+        source = ("import subprocess\nfrom functools import partial, Placeholder\n"
+                  "start = partial(subprocess.Popen, ['authored.exe'], -1, Placeholder, None, "
+                  "creationflags=0x08000000)\nstart('authored-image.exe')")
+        site, = check.python_sites(source)
+        self.assertEqual((site.line, site.kind), (4, 'subprocess.Popen'))
+        self.assertIn('partial positional placeholder', site.problem)
 
     def test_git_wait_terminates_a_slow_child_instead_of_waiting_forever(self):
         original_run = check.subprocess.run
