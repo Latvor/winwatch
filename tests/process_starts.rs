@@ -1,0 +1,212 @@
+//! Pure-Rust tests for process-start site scanning, review evidence, GitHub event selection,
+//! and Git range inspection.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use winwatch::process_starts::{
+    check_repo, digest, event_selection, git, inspect_source, load_reviews, native_interpreter,
+    parse_json, python_sites, review_covers, rust_sites, source_language,
+};
+
+struct TempRepo(PathBuf);
+
+impl TempRepo {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "winwatch-ps-test-{}-{tag}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "--quiet"]).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn rust_sites_detect_command_aliases_ffi_and_bare_python() {
+    let src = r#"
+use std::process::Command as ProcCmd;
+fn launch() {
+    let _ = ProcCmd::new("python3.13").spawn();
+    let _ = CreateProcessW(std::ptr::null(), "\"pythonw.exe\" -V", 0, 0, 0, 0x08000000);
+    let _ = CreateProcessW("/usr/bin/env", "python -V", 0, 0, 0, 0x08000000);
+    let _ = ProcCmd::new("git").output();
+}
+"#;
+    let sites = rust_sites(src).unwrap();
+    assert_eq!(sites.len(), 6);
+    assert!(sites[0].interpreter);
+    assert_eq!(sites[0].kind, "Rust Command::new");
+    assert_eq!(sites[1].kind, "Rust spawn");
+    assert!(sites[2].interpreter);
+    assert_eq!(sites[2].kind, "Rust CreateProcessW");
+    // Explicit literal application name overrides fallback command-line interpreter check
+    assert!(!sites[3].interpreter);
+    assert!(!sites[4].interpreter);
+    assert_eq!(sites[5].kind, "Rust output");
+}
+
+#[test]
+fn rust_string_escapes_and_raw_strings_decode_bare_interpreters() {
+    let src = r##"
+fn f() {
+    let _ = Command::new("py\x74hon3");
+    let _ = Command::new("py\u{74}hon");
+    let _ = Command::new(r#"pythonw.exe"#);
+}
+"##;
+    let sites = rust_sites(src).unwrap();
+    assert_eq!(sites.len(), 3);
+    assert!(sites.iter().all(|s| s.interpreter));
+}
+
+#[test]
+fn python_sites_check_flags_forbidden_bare_python_and_wildcards() {
+    let ok = "import subprocess\nsubprocess.run(['git'], creationflags=0x08000000)\n";
+    let sites = python_sites(ok).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].problem, None);
+
+    let forbidden = "import subprocess\nsubprocess.run(['git'], creationflags=0x08000000 | 8)\n";
+    let sites = python_sites(forbidden).unwrap();
+    assert!(sites[0]
+        .problem
+        .as_deref()
+        .unwrap()
+        .contains("defeats windowless launch"));
+
+    let bare = "import subprocess\nsubprocess.run(['python3.13', '-V'], creationflags=0x08000000)\n";
+    let sites = python_sites(bare).unwrap();
+    assert!(sites[0].interpreter);
+    assert!(sites[0]
+        .problem
+        .as_deref()
+        .unwrap()
+        .contains("bare Python selector"));
+
+    let wild = "from subprocess import *\n";
+    let sites = python_sites(wild).unwrap();
+    assert_eq!(sites[0].kind, "wildcard process API");
+}
+
+#[test]
+fn native_interpreter_and_language_classification() {
+    assert!(native_interpreter("python -V"));
+    assert!(native_interpreter("\"pythonw.exe\" -V"));
+    assert!(native_interpreter("py\0extra"));
+    assert!(native_interpreter("python3\0extra"));
+    assert!(!native_interpreter("/opt/python/bin/python -V"));
+    assert_eq!(source_language("a.RS"), Some("rust"));
+    assert_eq!(source_language("a.pyw"), Some("python"));
+    assert_eq!(source_language("a.md"), None);
+}
+
+#[test]
+fn github_event_selection_covers_pr_merge_group_and_push_ranges() {
+    let sha = "a".repeat(40);
+    let zero = "0".repeat(40);
+
+    let pr = parse_json(&format!(r#"{{"pull_request":{{"base":{{"sha":"{sha}"}}}}}}"#)).unwrap();
+    assert_eq!(
+        event_selection("pull_request", &pr, "refs/pull/1/merge").unwrap(),
+        vec!["--base", &sha]
+    );
+
+    let mg = parse_json(&format!(r#"{{"merge_group":{{"base_sha":"{sha}"}}}}"#)).unwrap();
+    assert_eq!(
+        event_selection("merge_group", &mg, "refs/heads/gh-readonly-queue/main").unwrap(),
+        vec!["--base", &sha]
+    );
+
+    let push_main = parse_json(&format!(
+        r#"{{"before":"{sha}","repository":{{"default_branch":"main"}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        event_selection("push", &push_main, "refs/heads/main").unwrap(),
+        vec!["--base", &format!("{sha}^{{tree}}")]
+    );
+
+    let push_first = parse_json(&format!(
+        r#"{{"before":"{zero}","repository":{{"default_branch":"main"}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        event_selection("push", &push_first, "refs/heads/main").unwrap(),
+        vec!["--all"]
+    );
+
+    let push_branch = parse_json(&format!(
+        r#"{{"before":"{sha}","repository":{{"default_branch":"main"}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        event_selection("push", &push_branch, "refs/heads/feature").unwrap(),
+        vec!["--base", "origin/main"]
+    );
+
+    assert!(event_selection("schedule", &push_main, "refs/heads/main").is_err());
+}
+
+#[test]
+fn git_inventory_and_shard_reviews_accept_valid_and_reject_stale() {
+    let repo = TempRepo::new("inv");
+    let empty_tree = String::from_utf8(
+        git(repo.path(), &["hash-object", "-w", "-t", "tree", "--stdin"]).unwrap(),
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let rust = "fn run() { Command::new(\"git\").creation_flags(0x08000000).spawn(); }\n";
+    fs::write(repo.path().join("launch.rs"), rust).unwrap();
+    let (_, failures) = check_repo(repo.path(), &empty_tree, false).unwrap();
+    assert!(!failures.is_empty());
+
+    // Add shard review covering both Command::new and spawn
+    let sites = inspect_source("launch.rs", rust).unwrap();
+    let d = digest(rust);
+    let entries: Vec<String> = sites
+        .iter()
+        .map(|s| {
+            format!(
+                r#"{{"path":"launch.rs","line":{},"kind":"{}","sha256":"{d}","reason":"sets CREATE_NO_WINDOW","evidence":[{{"path":"launch.rs","sha256":"{d}"}}]}}"#,
+                s.line, s.kind
+            )
+        })
+        .collect();
+    let shards = repo.path().join("tools/process_start_reviews");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(
+        shards.join("launch.json"),
+        format!("[{}]", entries.join(",")),
+    )
+    .unwrap();
+
+    let reviews = load_reviews(repo.path()).unwrap();
+    assert!(sites
+        .iter()
+        .all(|s| review_covers(repo.path(), "launch.rs", rust, s, &reviews)));
+    let (count, failures) = check_repo(repo.path(), &empty_tree, false).unwrap();
+    assert_eq!(count, 2);
+    assert!(failures.is_empty());
+
+    // Mutating the source invalidates the review digest
+    fs::write(repo.path().join("launch.rs"), rust.replace("0x08000000", "0")).unwrap();
+    let (_, failures) = check_repo(repo.path(), &empty_tree, false).unwrap();
+    assert_eq!(failures.len(), 2);
+}

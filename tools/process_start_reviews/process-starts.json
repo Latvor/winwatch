@@ -1,0 +1,28 @@
+[
+  {
+    "path": "src/process_starts.rs",
+    "line": 1212,
+    "kind": "Rust Command::new",
+    "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2",
+    "reason": "Process-start Git inventory helper sets CREATE_NO_WINDOW (0x08000000) and Stdio::null() before running git.",
+    "evidence": [
+      {
+        "path": "src/process_starts.rs",
+        "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2"
+      }
+    ]
+  },
+  {
+    "path": "src/process_starts.rs",
+    "line": 1221,
+    "kind": "Rust output",
+    "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2",
+    "reason": "Process-start Git inventory helper executes git with CREATE_NO_WINDOW (0x08000000) and Stdio::null() on Windows.",
+    "evidence": [
+      {
+        "path": "src/process_starts.rs",
+        "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2"
+      }
+    ]
+  }
+]

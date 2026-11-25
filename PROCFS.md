@@ -1,13 +1,12 @@
 # Procfs process census
 
-`procfs_census.py` is a finite, read-only companion to winwatch's Windows process census. It runs with Python 3.10+
-and the standard library in the Linux environment to measure. It starts no subprocess and reads no command line,
+`winwatch-procfs-census` (`src/procfs_census.rs`, `src/bin/winwatch-procfs-census.rs`) is a finite, read-only Rust companion to winwatch's Windows process census. It runs with zero external dependencies in the Linux environment to measure. It starts no subprocess and reads no command line,
 environment, account configuration or resident record. It enumerates process directories and reads only their
 `stat`, `status` and executable link, plus the kernel boot ID and the collector's PID namespace link. An explicit
 option below also reads the selected processes' aggregate page accounting.
 
 ```
-python3 -B procfs_census.py --image codex --json
+winwatch-procfs-census --image codex --json
 ```
 
 This command does not select or start a WSL distribution. For WSL, the caller must first establish that its chosen
@@ -40,7 +39,7 @@ fields and their accounting limits in `Documentation/filesystems/proc.rst`.
 ## Proportional and private resident memory
 
 ```
-python3 -B procfs_census.py --image codex --smaps-rollup --json
+winwatch-procfs-census --image codex --smaps-rollup --json
 ```
 
 `--smaps-rollup` adds `resident_detail_source: smaps_rollup` and each selected row's `resident_detail` object.
@@ -95,10 +94,10 @@ exit 0; acquisition failure exits 1 without a success document; invalid options 
 
 ## Check
 
-Set `PROCFS_TEST_ROOT` to an owned fixture directory and run:
+Run:
 
 ```
-python3 -B -m unittest discover -s tests -p 'test_procfs*.py' -v
+cargo test --test procfs_census
 ```
 
 Authored fixtures run on Windows and Linux. Linux additionally checks a real owned parent and child, waits for that

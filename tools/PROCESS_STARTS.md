@@ -8,9 +8,9 @@ executing it. A separate audit covers all tracked Rust files under `src` and
 Run the readers locally with:
 
 ```sh
-cargo install --locked --offline --path tools/source-lexer --target "$(rustc --print host-tuple)" --target-dir target/source-lexer --root target/source-lexer
-python -B tools/process_start_check.py --base origin/main
-python -B tools/audit_background_starts.py
+cargo run --locked --offline --bin winwatch-process-starts -- --base origin/main
+cargo run --locked --offline --bin winwatch-process-starts -- --audit-background
+cargo test --locked --offline --test process_starts
 ```
 
 Rust source inspection uses the finite `winwatch-source-lexer` helper built in
