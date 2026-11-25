@@ -221,13 +221,13 @@ pub fn kilobytes_to_bytes(value: &str) -> Option<u64> {
 pub fn parse_status(text: &str, pid: u32) -> Result<StatusMemory, String> {
     let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
     for line in text.lines() {
-        if let Some((name, value)) = line.split_once(':') {
-            if matches!(
+        if let Some((name, value)) = line.split_once(':')
+            && matches!(
                 name,
                 "Pid" | "VmRSS" | "VmSize" | "RssAnon" | "RssFile" | "RssShmem"
-            ) {
-                values.entry(name).or_default().push(value.trim());
-            }
+            )
+        {
+            values.entry(name).or_default().push(value.trim());
         }
     }
     let pid_text = pid.to_string();
@@ -277,8 +277,8 @@ pub fn parse_rollup(text: &str) -> Result<RollupDetail, String> {
     }
     let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if matches!(
+        if let Some((name, value)) = line.split_once(':')
+            && matches!(
                 name,
                 "Rss"
                     | "Pss"
@@ -287,9 +287,9 @@ pub fn parse_rollup(text: &str) -> Result<RollupDetail, String> {
                     | "Private_Hugetlb"
                     | "Swap"
                     | "SwapPss"
-            ) {
-                values.entry(name).or_default().push(value.trim());
-            }
+            )
+        {
+            values.entry(name).or_default().push(value.trim());
         }
     }
     let take = |key: &str| -> Option<u64> {
@@ -429,24 +429,24 @@ pub fn read_process_with(
         } else {
             None
         };
-        if let Ok(after_text) = reader.read_text(&path.join("stat"), 16_384) {
-            if let Ok(after) = parse_stat(&after_text, pid) {
-                let new_link = reader.executable(&path);
-                if stable(before, &after, link.as_deref(), new_link.as_deref()) {
-                    row.state = "observed".into();
-                    row.rss_bytes = memory.rss_bytes;
-                    row.virtual_bytes = memory.virtual_bytes;
-                    row.rss_anon_bytes = memory.rss_anon_bytes;
-                    row.rss_file_bytes = memory.rss_file_bytes;
-                    row.rss_shmem_bytes = memory.rss_shmem_bytes;
-                    if smaps_rollup {
-                        row.resident_detail = detail;
-                    }
-                } else if "ZXx".contains(after.state) {
-                    row.state = "exited".into();
-                } else {
-                    row.state = "changed".into();
+        if let Ok(after_text) = reader.read_text(&path.join("stat"), 16_384)
+            && let Ok(after) = parse_stat(&after_text, pid)
+        {
+            let new_link = reader.executable(&path);
+            if stable(before, &after, link.as_deref(), new_link.as_deref()) {
+                row.state = "observed".into();
+                row.rss_bytes = memory.rss_bytes;
+                row.virtual_bytes = memory.virtual_bytes;
+                row.rss_anon_bytes = memory.rss_anon_bytes;
+                row.rss_file_bytes = memory.rss_file_bytes;
+                row.rss_shmem_bytes = memory.rss_shmem_bytes;
+                if smaps_rollup {
+                    row.resident_detail = detail;
                 }
+            } else if "ZXx".contains(after.state) {
+                row.state = "exited".into();
+            } else {
+                row.state = "changed".into();
             }
         }
     }
@@ -527,10 +527,10 @@ pub fn select(
         .collect();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&pid, row) in rows {
-        if links.get(&pid).map(String::as_str) == Some("birth-compatible") {
-            if let Some(ppid) = row.parent_pid {
-                children.entry(ppid).or_default().push(pid);
-            }
+        if links.get(&pid).map(String::as_str) == Some("birth-compatible")
+            && let Some(ppid) = row.parent_pid
+        {
+            children.entry(ppid).or_default().push(pid);
         }
     }
     let mut pending: Vec<u32> = roots.iter().copied().collect();
@@ -838,12 +838,12 @@ impl CensusReport {
                 item.parent_link.clone(),
                 js_opt(r.image.as_deref()),
             ];
-            if smaps_rollup {
-                if let Some(ref d) = r.resident_detail {
-                    cols.push(d.state.clone());
-                    cols.push(opt_u64_col(d.pss_bytes));
-                    cols.push(opt_u64_col(d.private_resident_bytes));
-                }
+            if smaps_rollup
+                && let Some(ref d) = r.resident_detail
+            {
+                cols.push(d.state.clone());
+                cols.push(opt_u64_col(d.pss_bytes));
+                cols.push(opt_u64_col(d.private_resident_bytes));
             }
             out.push_str(&cols.join("\t"));
             out.push('\n');
@@ -864,7 +864,7 @@ pub fn validate_image(image: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_cli<I, S>(args: I) -> Result<(i32, String, String), ()>
+pub fn run_cli<I, S>(args: I) -> (u8, String, String)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -876,7 +876,7 @@ where
             .filter(|a| a.as_str() == flag || a.starts_with(&format!("{flag}=")))
             .count();
         if count > 1 {
-            return Ok((2, String::new(), format!("error: duplicate {flag}\n")));
+            return (2, String::new(), format!("error: duplicate {flag}\n"));
         }
     }
     let mut image: Option<String> = None;
@@ -893,7 +893,7 @@ where
         } else if arg == "--image" {
             i += 1;
             let Some(v) = argv.get(i) else {
-                return Ok((2, String::new(), "error: --image requires a value\n".into()));
+                return (2, String::new(), "error: --image requires a value\n".into());
             };
             image = Some(v.clone());
         } else if let Some(v) = arg.strip_prefix("--image=") {
@@ -901,28 +901,28 @@ where
         } else if arg == "--proc-root" {
             i += 1;
             let Some(v) = argv.get(i) else {
-                return Ok((2, String::new(), "error: --proc-root requires a value\n".into()));
+                return (2, String::new(), "error: --proc-root requires a value\n".into());
             };
             proc_root = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--proc-root=") {
             proc_root = Some(PathBuf::from(v));
         } else {
-            return Ok((2, String::new(), format!("error: unrecognized argument: {arg}\n")));
+            return (2, String::new(), format!("error: unrecognized argument: {arg}\n"));
         }
         i += 1;
     }
     let Some(image) = image else {
-        return Ok((2, String::new(), "error: --image is required\n".into()));
+        return (2, String::new(), "error: --image is required\n".into());
     };
     if let Err(err) = validate_image(&image) {
-        return Ok((2, String::new(), format!("error: {err}\n")));
+        return (2, String::new(), format!("error: {err}\n"));
     }
     if proc_root.is_none() && !cfg!(target_os = "linux") {
-        return Ok((
+        return (
             2,
             String::new(),
             "error: live collection requires Linux; an explicit --proc-root labels a fixture/root reading\n".into(),
-        ));
+        );
     }
     let (root, source) = match proc_root {
         Some(p) => (p, "configured-root"),
@@ -931,7 +931,7 @@ where
     let report = match collect(&root, &image, source, smaps_rollup) {
         Ok(r) => r,
         Err(err) => {
-            return Ok((1, String::new(), format!("procfs census unavailable: {err}\n")));
+            return (1, String::new(), format!("procfs census unavailable: {err}\n"));
         }
     };
     let stdout = if json_out {
@@ -939,5 +939,5 @@ where
     } else {
         report.to_table(smaps_rollup)
     };
-    Ok((0, stdout, String::new()))
+    (0, stdout, String::new())
 }

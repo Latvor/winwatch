@@ -24,6 +24,8 @@ pub const GWL_EXSTYLE: i32 = -20;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const OPEN_ALWAYS: u32 = 4;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+pub const WM_QUIT: u32 = 0x0012;
+pub const PM_NOREMOVE: u32 = 0x0000;
 
 #[repr(C)]
 pub struct ProcessEntry32W {
@@ -127,7 +129,9 @@ unsafe extern "system" {
     ) -> i32;
     pub fn QueryFullProcessImageNameW(h: Handle, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
     pub fn GetSystemTimeAsFileTime(ft: *mut FileTime);
+    pub fn GetCurrentProcess() -> Handle;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
     pub fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -162,6 +166,8 @@ unsafe extern "system" {
         flags: u32,
     ) -> Handle;
     pub fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+    pub fn PostThreadMessageW(tid: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
     pub fn TranslateMessage(msg: *const Msg) -> i32;
     pub fn DispatchMessageW(msg: *const Msg) -> isize;
     pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;

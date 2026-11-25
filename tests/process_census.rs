@@ -245,3 +245,29 @@ fn census_unicode_owned_image_is_selected() {
 fn image_path_of_an_owned_long_path_process_is_available() {
     check_owned_image("long-path", "authored-path-census-child.exe", 7);
 }
+
+#[test]
+fn table_update_treats_image_case_changes_as_same_process() {
+    use std::collections::HashMap;
+    use winwatch::procs::{Info, Table};
+
+    let mut table = Table::default();
+    let first = HashMap::from([(4242u32, (100u32, "ConHost.exe".to_string()))]);
+    let mut read_fail = |_pid: u32| Info::default();
+    let fresh1 = table.update(&[4242], &first, 1_000, &mut read_fail);
+    assert_eq!(fresh1.len(), 1);
+    assert_eq!(fresh1[0].image, "ConHost.exe");
+    assert!(table.dead.is_empty());
+
+    let second = HashMap::from([(4242u32, (100u32, "conhost.exe".to_string()))]);
+    let fresh2 = table.update(&[4242], &second, 2_000, &mut read_fail);
+    assert!(
+        fresh2.is_empty(),
+        "case-only image change must not emit a duplicate fresh console-host event"
+    );
+    assert!(
+        table.dead.is_empty(),
+        "case-only image change must not retire the live process"
+    );
+    assert_eq!(table.alive.len(), 1);
+}

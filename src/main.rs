@@ -38,7 +38,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ffi::*;
@@ -87,6 +88,7 @@ struct Shared {
     log: Mutex<Log>,
     log_consoles: bool,
     me: u32,
+    me_start: u64,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -468,6 +470,16 @@ struct Costs {
     fill_us: u128,
 }
 
+fn own_start_time() -> u64 {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle; GetProcessTimes writes four FILETIMEs.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } != 0 {
+        c.ticks()
+    } else {
+        0
+    }
+}
+
 fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
     let tracked = s
         .table
@@ -478,7 +490,7 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
     let body = format!(
         "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{}}}\n",
         s.me,
-        read_process(s.me).start,
+        s.me_start,
         js(&iso(started)),
         js(&iso(now())),
         c.polls,
@@ -512,7 +524,7 @@ struct Polling {
     poll_ms: u64,
     costs: Costs,
     fill: Instant,
-    beat: Instant,
+    beat: Option<Instant>,
 }
 
 impl Polling {
@@ -526,8 +538,19 @@ impl Polling {
                 fill_us: 0,
             },
             fill: Instant::now(),
-            beat: Instant::now() - Duration::from_secs(HEARTBEAT_S),
+            beat: None,
         }
+    }
+
+    fn heartbeat_due(&self, now: Instant) -> bool {
+        match self.beat {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= Duration::from_secs(HEARTBEAT_S),
+        }
+    }
+
+    fn mark_heartbeat(&mut self, now: Instant) {
+        self.beat = Some(now);
     }
 
     fn run(mut self, shared: &Shared, dir: &Path, started: u64) {
@@ -543,9 +566,10 @@ impl Polling {
                 self.costs.polls += 1;
                 self.costs.poll_us += t0.elapsed().as_micros();
             }
-            if self.beat.elapsed() >= Duration::from_secs(HEARTBEAT_S) {
+            let beat_now = Instant::now();
+            if self.heartbeat_due(beat_now) {
                 heartbeat(shared, dir, started, &self.costs);
-                self.beat = Instant::now();
+                self.mark_heartbeat(beat_now);
             }
             std::thread::sleep(Duration::from_millis(self.poll_ms).saturating_sub(t0.elapsed()));
         }
@@ -583,6 +607,7 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
         log_consoles,
         // SAFETY: no arguments.
         me: unsafe { GetCurrentProcessId() },
+        me_start: own_start_time(),
     };
     if SHARED.set(shared).is_err() {
         return 1;
@@ -590,10 +615,16 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
     let s = SHARED.get().expect("set");
     let started = now();
     poll(s, Some(&snapshot()), true);
-    std::thread::spawn(move || Polling::new(poll_ms).run(s, &dir, started));
-    // SAFETY: the hook procedure lives for the process; this thread pumps its messages until the process ends.
+    // Ensure this thread owns a Win32 message queue before spawning the polling thread so
+    // an unexpected polling exit can wake the message loop via PostThreadMessageW.
+    let main_tid = unsafe { GetCurrentThreadId() };
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
     unsafe {
-        let hook = SetWinEventHook(
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+    // SAFETY: the hook procedure lives for the process; this thread pumps its messages until the process ends.
+    let hook = unsafe {
+        SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
             std::ptr::null_mut(),
@@ -601,22 +632,58 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        if hook.is_null() {
-            eprintln!("winwatch: SetWinEventHook failed (is this an interactive desktop?)");
-            return 1;
+        )
+    };
+    if hook.is_null() {
+        eprintln!("winwatch: SetWinEventHook failed (is this an interactive desktop?)");
+        return 1;
+    }
+    let polling_exited = Arc::new(AtomicBool::new(false));
+    let polling_exited_bg = Arc::clone(&polling_exited);
+    let poller = std::thread::spawn(move || {
+        struct ExitSignal {
+            main_tid: u32,
+            exited: Arc<AtomicBool>,
         }
-        println!(
-            "{} winwatch {} recording to {}",
-            iso(now()),
-            s.me,
-            home().display()
-        );
-        let mut msg: Msg = std::mem::zeroed();
+        impl Drop for ExitSignal {
+            fn drop(&mut self) {
+                self.exited.store(true, Ordering::SeqCst);
+                // SAFETY: posts WM_QUIT to wake the main thread's message loop if polling exits or panics.
+                unsafe {
+                    PostThreadMessageW(self.main_tid, WM_QUIT, 0, 0);
+                }
+            }
+        }
+        let _signal = ExitSignal {
+            main_tid,
+            exited: polling_exited_bg,
+        };
+        Polling::new(poll_ms).run(s, &dir, started);
+    });
+    println!(
+        "{} winwatch {} recording to {}",
+        iso(now()),
+        s.me,
+        home().display()
+    );
+    if polling_exited.load(Ordering::SeqCst) {
+        let _ = poller.join();
+        eprintln!("winwatch: polling thread exited unexpectedly");
+        return 1;
+    }
+    unsafe {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if polling_exited.load(Ordering::SeqCst) {
+                break;
+            }
         }
+    }
+    if polling_exited.load(Ordering::SeqCst) || poller.is_finished() {
+        let _ = poller.join();
+        eprintln!("winwatch: polling thread exited unexpectedly");
+        return 1;
     }
     0
 }
@@ -1275,6 +1342,7 @@ mod tests {
             log: Mutex::new(fixture.log()),
             log_consoles: false,
             me: std::process::id(),
+            me_start: own_start_time(),
         };
         heartbeat(
             &shared,
@@ -1291,6 +1359,47 @@ mod tests {
         assert_eq!(log.errors, 1, "failed heartbeat rename must be reported");
         assert!(log.last_error.as_deref().unwrap().contains("state.json"));
         assert!(!fixture.0.join("state.json.tmp").exists());
+    }
+
+    #[test]
+    fn polling_new_schedules_immediate_heartbeat_without_instant_underflow() {
+        let mut polling = Polling::new(100);
+        assert!(polling.beat.is_none());
+        let t0 = Instant::now();
+        assert!(polling.heartbeat_due(t0));
+        polling.mark_heartbeat(t0);
+        assert!(!polling.heartbeat_due(t0));
+        assert!(!polling.heartbeat_due(t0 + Duration::from_secs(HEARTBEAT_S - 1)));
+        assert!(polling.heartbeat_due(t0 + Duration::from_secs(HEARTBEAT_S)));
+    }
+
+    #[test]
+    fn cached_own_start_time_is_nonzero_and_reused_by_heartbeat() {
+        let start = own_start_time();
+        assert_ne!(start, 0);
+        let fixture = Fixture::new("heartbeat-cached-start");
+        let shared = Shared {
+            table: Mutex::new(Table::default()),
+            consoles: Mutex::new(VecDeque::new()),
+            shown: Mutex::new(HashMap::new()),
+            log: Mutex::new(fixture.log()),
+            log_consoles: false,
+            me: std::process::id(),
+            me_start: start,
+        };
+        heartbeat(
+            &shared,
+            &fixture.0,
+            now(),
+            &Costs {
+                polls: 1,
+                poll_us: 10,
+                fills: 0,
+                fill_us: 0,
+            },
+        );
+        let body = fs::read_to_string(fixture.0.join("state.json")).unwrap();
+        assert!(body.contains(&format!("\"start\":\"{start}\"")), "{body}");
     }
 
     #[test]

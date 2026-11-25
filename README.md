@@ -62,8 +62,8 @@ The command creates no children, changes no target process, and requires no resi
 
 ## Records
 
-For a Linux or already-running WSL environment, [PROCFS.md](PROCFS.md) describes the finite standard-library-only
-`procfs_census.py` companion. It reports Linux memory semantics separately and does not select or start WSL.
+For a Linux or already-running WSL environment, [PROCFS.md](PROCFS.md) describes the finite zero-dependency Rust
+`winwatch-procfs-census` companion. It reports Linux memory semantics separately and does not select or start WSL.
 
 The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user's profile. All records are JSON lines.
 
@@ -183,9 +183,10 @@ also do not prove fresh process liveness, successful persistence or complete win
 
 ## Process-start checks
 
-The receiving workflow checks Python and Rust process starts for windowless
-creation and explicit interpreter selection. Rust inspection uses the portable,
-source-only `winwatch-source-lexer` binary built from this checkout for the host.
+The receiving workflow runs the zero-dependency Rust `winwatch-process-starts` binary
+to check Python and Rust process starts for windowless creation and explicit interpreter
+selection, using the shared in-process `winwatch::source_lexer` module (also built as
+the standalone portable `winwatch-source-lexer` binary).
 See [the source-check guide](tools/PROCESS_STARTS.md)
 for local commands, evidence records and the limits of source inspection.
 

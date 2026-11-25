@@ -149,8 +149,7 @@ fn empty_is_dated_and_failed_enumeration_is_not_empty() {
         "--image",
         "codex",
         "--json",
-    ])
-    .unwrap();
+    ]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"processes\":[]"));
     fs::remove_file(dir.path().join("sys/kernel/random/boot_id")).unwrap();
@@ -160,8 +159,7 @@ fn empty_is_dated_and_failed_enumeration_is_not_empty() {
         "--image",
         "codex",
         "--json",
-    ])
-    .unwrap();
+    ]);
     assert_eq!(code, 1);
     assert_eq!(stdout, "");
     assert!(stderr.contains("procfs census unavailable"));
@@ -311,7 +309,7 @@ fn bad_selectors_refuse_before_a_reading() {
         vec!["--image", "codex", "--image", "other"],
         vec!["--image", "codex", "--js"],
     ] {
-        let (code, stdout, _) = run_cli(args).unwrap();
+        let (code, stdout, _) = run_cli(args);
         assert_eq!(code, 2);
         assert_eq!(stdout, "");
     }
@@ -445,8 +443,7 @@ fn smaps_rollup_detail_and_selection_only_and_invalid_handling() {
         "--smaps-rollup",
         "--smaps-rollup",
         "--json",
-    ])
-    .unwrap();
+    ]);
     assert_eq!(code, 2);
     assert_eq!(stdout, "");
 }

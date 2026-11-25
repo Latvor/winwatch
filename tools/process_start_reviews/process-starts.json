@@ -1,27 +1,27 @@
 [
   {
     "path": "src/process_starts.rs",
-    "line": 1212,
+    "line": 2155,
     "kind": "Rust Command::new",
-    "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2",
-    "reason": "Process-start Git inventory helper sets CREATE_NO_WINDOW (0x08000000) and Stdio::null() before running git.",
+    "sha256": "90c20fd0de6d64b64db09ee58f4149770e386699f86567bbb43c7e604b885afb",
+    "reason": "Process-start Git inventory helper sets CREATE_NO_WINDOW (0x08000000) and Stdio::null() before running git with a bounded 60-second timeout.",
     "evidence": [
       {
         "path": "src/process_starts.rs",
-        "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2"
+        "sha256": "90c20fd0de6d64b64db09ee58f4149770e386699f86567bbb43c7e604b885afb"
       }
     ]
   },
   {
     "path": "src/process_starts.rs",
-    "line": 1221,
-    "kind": "Rust output",
-    "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2",
-    "reason": "Process-start Git inventory helper executes git with CREATE_NO_WINDOW (0x08000000) and Stdio::null() on Windows.",
+    "line": 2164,
+    "kind": "Rust spawn",
+    "sha256": "90c20fd0de6d64b64db09ee58f4149770e386699f86567bbb43c7e604b885afb",
+    "reason": "Process-start Git inventory helper spawns git with CREATE_NO_WINDOW (0x08000000), Stdio::null(), pipe reader threads, and a bounded 60-second timeout.",
     "evidence": [
       {
         "path": "src/process_starts.rs",
-        "sha256": "4a29d10f19628e8d1688a178ddcd920653438010cfed4bda78178a24ed0e18f2"
+        "sha256": "90c20fd0de6d64b64db09ee58f4149770e386699f86567bbb43c7e604b885afb"
       }
     ]
   }

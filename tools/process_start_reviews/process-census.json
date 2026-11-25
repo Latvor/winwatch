@@ -1,0 +1,80 @@
+[
+  {
+    "path": "tests/process_census.rs",
+    "line": 24,
+    "kind": "Rust Command::new",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test launches built winwatch binary with CREATE_NO_WINDOW (0x08000000).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  },
+  {
+    "path": "tests/process_census.rs",
+    "line": 28,
+    "kind": "Rust output",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test collects output from built winwatch binary with CREATE_NO_WINDOW (0x08000000).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  },
+  {
+    "path": "tests/process_census.rs",
+    "line": 43,
+    "kind": "Rust Command::new",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test spawns owned helper binary with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (0x08000200).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  },
+  {
+    "path": "tests/process_census.rs",
+    "line": 50,
+    "kind": "Rust spawn",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test spawns owned helper binary with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (0x08000200).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  },
+  {
+    "path": "tests/process_census.rs",
+    "line": 187,
+    "kind": "Rust Command::new",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test spawns owned helper binary via canonical path with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (0x08000200).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  },
+  {
+    "path": "tests/process_census.rs",
+    "line": 194,
+    "kind": "Rust spawn",
+    "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b",
+    "reason": "Integration test spawns owned helper binary via canonical path with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (0x08000200).",
+    "evidence": [
+      {
+        "path": "tests/process_census.rs",
+        "sha256": "e8f3f4b9a8b60f578cc55fde5bf27f5336f498da57d61d99c04c452778c78e8b"
+      }
+    ]
+  }
+]

@@ -139,7 +139,8 @@ impl Table {
                 // Check the candidate's creation time when snapshot labels change.
                 match named.get(&pid) {
                     Some((ppid, image))
-                        if p.image != UNKNOWN_IMAGE && (p.ppid != *ppid || p.image != *image) => {}
+                        if p.image != UNKNOWN_IMAGE
+                            && (p.ppid != *ppid || !p.image.eq_ignore_ascii_case(image)) => {}
                     _ => continue,
                 }
                 let info = read(pid);
@@ -488,6 +489,40 @@ fn census_identity(start: u64, exit: Option<u64>, after: Option<(u64, u64)>) -> 
     start != 0 && exit == Some(0) && after == Some((start, 0))
 }
 
+/// Validates a `ProcessCommandLineInformation` buffer returned by `NtQueryInformationProcess`
+/// before reading UTF-16 code units from its `UNICODE_STRING` payload.
+unsafe fn parse_unicode_string_buffer(buf: &[u64], returned_bytes: usize) -> Option<String> {
+    let capacity_bytes = buf.len().checked_mul(std::mem::size_of::<u64>())?;
+    let header_bytes = std::mem::size_of::<UnicodeString>();
+    if returned_bytes < header_bytes || returned_bytes > capacity_bytes {
+        return None;
+    }
+    // SAFETY: `buf` is 8-byte aligned (`u64`) and `returned_bytes >= size_of::<UnicodeString>()`.
+    let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+    if us.length == 0 {
+        return Some(String::new());
+    }
+    if us.buffer.is_null() || us.length % 2 != 0 {
+        return None;
+    }
+    let str_start = us.buffer as usize;
+    if !str_start.is_multiple_of(std::mem::align_of::<u16>()) {
+        return None;
+    }
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start.checked_add(returned_bytes)?;
+    let header_end = buf_start.checked_add(header_bytes)?;
+    let str_bytes = usize::from(us.length);
+    let str_end = str_start.checked_add(str_bytes)?;
+    if str_start < header_end || str_end > buf_end {
+        return None;
+    }
+    // SAFETY: `us.buffer` is non-null, 2-byte aligned, has even byte length, and lies strictly
+    // inside `buf[..returned_bytes]`.
+    let s = unsafe { std::slice::from_raw_parts(us.buffer, str_bytes / 2) };
+    Some(String::from_utf16_lossy(s))
+}
+
 /// The command line of the process behind `h` (ProcessCommandLineInformation).
 unsafe fn command_line(h: Handle) -> Option<String> {
     let mut need = 0u32;
@@ -504,30 +539,128 @@ unsafe fn command_line(h: Handle) -> Option<String> {
     if st != STATUS_INFO_LENGTH_MISMATCH || need == 0 || need > 1 << 20 {
         return None;
     }
-    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
-    // SAFETY: the buffer holds `need` bytes, 8-aligned for the UNICODE_STRING at its start.
+    let alloc_bytes = need;
+    let mut buf = vec![0u64; (alloc_bytes as usize).div_ceil(8)];
+    let mut returned = 0u32;
+    // SAFETY: the buffer holds `alloc_bytes` bytes, 8-aligned for the UNICODE_STRING at its start.
     unsafe {
         let st = NtQueryInformationProcess(
             h,
             PROCESS_COMMAND_LINE_INFORMATION,
             buf.as_mut_ptr().cast(),
-            need,
-            &mut need,
+            alloc_bytes,
+            &mut returned,
         );
-        if st < 0 {
+        if st < 0 || returned > alloc_bytes {
             return None;
         }
-        let us = &*(buf.as_ptr() as *const UnicodeString);
-        if us.buffer.is_null() || us.length == 0 {
-            return Some(String::new());
-        }
-        let s = std::slice::from_raw_parts(us.buffer, us.length as usize / 2);
-        Some(String::from_utf16_lossy(s))
+        parse_unicode_string_buffer(&buf, returned as usize)
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn command_line_buffer_parser_validates_bounds_alignment_and_even_length() {
+        let header_size = std::mem::size_of::<UnicodeString>();
+        let payload: Vec<u16> = "winwatch --ok".encode_utf16().collect();
+        let payload_bytes = payload.len() * 2;
+        let total_bytes = header_size + payload_bytes;
+        let mut buf = vec![0u64; total_bytes.div_ceil(8) + 2];
+
+        let base = buf.as_mut_ptr() as *mut u8;
+        let payload_ptr = unsafe { base.add(header_size) as *mut u16 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), payload_ptr, payload.len());
+            std::ptr::write(
+                base as *mut UnicodeString,
+                UnicodeString {
+                    length: payload_bytes as u16,
+                    maximum_length: payload_bytes as u16,
+                    buffer: payload_ptr,
+                },
+            );
+        }
+
+        // Valid buffer
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) }.as_deref(),
+            Some("winwatch --ok")
+        );
+
+        // Truncated returned_bytes smaller than header
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, header_size - 1) },
+            None
+        );
+
+        // Truncated returned_bytes cutting off payload
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes - 2) },
+            None
+        );
+
+        // Oversized returned_bytes exceeding allocation
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, buf.len() * 8 + 8) },
+            None
+        );
+
+        // Odd byte length
+        unsafe {
+            (*(base as *mut UnicodeString)).length = (payload_bytes - 1) as u16;
+        }
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) },
+            None
+        );
+
+        // Unaligned pointer (+1 byte)
+        unsafe {
+            let us = &mut *(base as *mut UnicodeString);
+            us.length = 4;
+            us.buffer = base.add(header_size + 1) as *mut u16;
+        }
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) },
+            None
+        );
+
+        // Out-of-buffer pointer (pointing before allocation / outside)
+        let mut external = [0u16; 8];
+        unsafe {
+            let us = &mut *(base as *mut UnicodeString);
+            us.length = 4;
+            us.buffer = external.as_mut_ptr();
+        }
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) },
+            None
+        );
+
+        // Null pointer with non-zero length
+        unsafe {
+            let us = &mut *(base as *mut UnicodeString);
+            us.length = 4;
+            us.buffer = std::ptr::null_mut();
+        }
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) },
+            None
+        );
+
+        // Zero length returns empty string
+        unsafe {
+            let us = &mut *(base as *mut UnicodeString);
+            us.length = 0;
+            us.buffer = std::ptr::null_mut();
+        }
+        assert_eq!(
+            unsafe { parse_unicode_string_buffer(&buf, total_bytes) }.as_deref(),
+            Some("")
+        );
+    }
 
     #[test]
     fn image_path_reads_available_names_after_a_small_buffer() {

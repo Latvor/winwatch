@@ -210,3 +210,157 @@ fn git_inventory_and_shard_reviews_accept_valid_and_reject_stale() {
     let (_, failures) = check_repo(repo.path(), &empty_tree, false).unwrap();
     assert_eq!(failures.len(), 2);
 }
+
+#[test]
+fn python_creationflags_rejects_string_literals_bad_operators_and_unknown_conditionals() {
+    for src in [
+        "import subprocess\nsubprocess.run(['git'], creationflags='CREATE_NO_WINDOW')\n",
+        "import subprocess\nsubprocess.run(['git'], creationflags=0 if cond else subprocess.CREATE_NO_WINDOW)\n",
+        "import subprocess\nsubprocess.run(['git'], creationflags=subprocess.CREATE_NO_WINDOW & 0)\n",
+        "import subprocess\nsubprocess.run(['git'], creationflags=unknown_var | subprocess.CREATE_NO_WINDOW)\n",
+        "import os, subprocess\nsubprocess.run(['git'], creationflags=0 if os.name == 'nt' else subprocess.CREATE_NO_WINDOW)\n",
+        "import subprocess\nCREATE_NO_WINDOW = 0\nsubprocess.run(['git'], creationflags=CREATE_NO_WINDOW)\n",
+    ] {
+        let sites = python_sites(src).unwrap();
+        assert_eq!(sites.len(), 1, "{src}");
+        assert!(sites[0].problem.is_some(), "must reject bypass: {src}");
+    }
+
+    // Valid Windows platform conditionals and verified imports pass.
+    for ok in [
+        "import os, subprocess\nsubprocess.run(['git'], creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)\n",
+        "import sys, subprocess\nsubprocess.run(['git'], creationflags=0 if sys.platform != 'win32' else subprocess.CREATE_NO_WINDOW)\n",
+        "import subprocess\nsubprocess.run(['git'], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n",
+        "from subprocess import CREATE_NO_WINDOW, run\nrun(['git'], creationflags=CREATE_NO_WINDOW)\n",
+    ] {
+        let sites = python_sites(ok).unwrap();
+        assert_eq!(sites.len(), 1, "{ok}");
+        assert_eq!(sites[0].problem, None, "must accept valid form: {ok}");
+    }
+}
+
+#[test]
+fn python_detects_import_aliases_partials_and_keyword_bare_python() {
+    // import subprocess as sp
+    let aliased = "import subprocess as sp\nsp.run(['git'])\n";
+    let sites = python_sites(aliased).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].problem.is_some());
+
+    let aliased_ok = "import subprocess as sp\nsp.run(['git'], creationflags=sp.CREATE_NO_WINDOW)\n";
+    let sites = python_sites(aliased_ok).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].problem, None);
+
+    // from subprocess import Popen
+    let from_imp = "from subprocess import Popen\nPopen(['git'])\n";
+    let sites = python_sites(from_imp).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].problem.is_some());
+
+    // functools.partial
+    let partial_bad = "from functools import partial\nimport subprocess\nrun_cmd = partial(subprocess.run)\nrun_cmd(['git'])\n";
+    let sites = python_sites(partial_bad).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].problem.is_some());
+
+    let partial_ok = "from functools import partial\nimport subprocess\nrun_cmd = partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nrun_cmd(['git'])\n";
+    let sites = python_sites(partial_ok).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].problem, None);
+
+    let partial_bare = "from functools import partial\nimport subprocess\nrun_cmd = partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nrun_cmd(['python'])\n";
+    let sites = python_sites(partial_bare).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].interpreter);
+
+    // Keyword args= and executable= bare Python detection
+    let kw_args = "import subprocess\nsubprocess.run(cwd='.', args=['python', '-V'], creationflags=0x08000000)\n";
+    let sites = python_sites(kw_args).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].interpreter);
+    assert!(sites[0].problem.as_deref().unwrap().contains("bare Python"));
+
+    let kw_exec = "import subprocess\nsubprocess.run(['git'], executable='pythonw.exe', creationflags=0x08000000)\n";
+    let sites = python_sites(kw_exec).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].interpreter);
+
+    // Non-executable second argv element is not a bare interpreter
+    let safe_arg = "import subprocess\nsubprocess.run(['echo', 'python'], creationflags=0x08000000)\n";
+    let sites = python_sites(safe_arg).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(!sites[0].interpreter);
+    assert_eq!(sites[0].problem, None);
+}
+
+#[test]
+fn rust_turbofish_command_new_still_detects_bare_python() {
+    let src = r#"
+fn launch() {
+    let _ = Command::new::<&str>("python").spawn();
+    let _ = Command::new::<Vec<&str>>("python3.14").output();
+}
+"#;
+    let sites = rust_sites(src).unwrap();
+    let ctors: Vec<_> = sites.iter().filter(|s| s.kind == "Rust Command::new").collect();
+    assert_eq!(ctors.len(), 2);
+    assert!(ctors.iter().all(|s| s.interpreter));
+}
+
+#[test]
+fn reviews_reject_duplicate_keys_missing_fields_non_json_and_escaping_paths() {
+    use winwatch::process_starts::{
+        parse_review_batch, review_evidence_matches, EvidenceItem, ReviewRecord,
+    };
+
+    // Duplicate JSON keys rejected
+    assert!(parse_json(r#"{"a": 1, "a": 2}"#).is_err());
+
+    // Missing or wrong-typed review fields rejected
+    let valid_sha = "a".repeat(64);
+    for bad in [
+        format!(r#"[{{"line":1,"kind":"Rust spawn","sha256":"{valid_sha}","reason":"ok","evidence":[{{"path":"a.rs","sha256":"{valid_sha}"}}]}}]"#),
+        format!(r#"[{{"path":"a.rs","line":0,"kind":"Rust spawn","sha256":"{valid_sha}","reason":"ok","evidence":[{{"path":"a.rs","sha256":"{valid_sha}"}}]}}]"#),
+        format!(r#"[{{"path":"a.rs","line":"1","kind":"Rust spawn","sha256":"{valid_sha}","reason":"ok","evidence":[{{"path":"a.rs","sha256":"{valid_sha}"}}]}}]"#),
+        format!(r#"[{{"path":"a.rs","line":1,"kind":"Rust spawn","sha256":"short","reason":"ok","evidence":[{{"path":"a.rs","sha256":"{valid_sha}"}}]}}]"#),
+        format!(r#"[{{"path":"a.rs","line":1,"kind":"Rust spawn","sha256":"{valid_sha}","reason":"ok","evidence":[]}}]"#),
+    ] {
+        assert!(parse_review_batch(&bad, "bad.json").is_err(), "{bad}");
+    }
+
+    // Non-.json entry in tools/process_start_reviews is rejected
+    let repo = TempRepo::new("non-json");
+    let shards = repo.path().join("tools/process_start_reviews");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("notes.txt"), "unexpected").unwrap();
+    assert!(load_reviews(repo.path()).is_err());
+
+    // Windows Prefix/RootDir and parent-escape evidence paths are rejected
+    let outside = std::env::temp_dir().join(format!(
+        "winwatch-outside-ev-{}.txt",
+        std::process::id()
+    ));
+    fs::write(&outside, "secret").unwrap();
+    let out_sha = digest("secret");
+    for bad_path in [
+        "../outside.txt",
+        "/etc/passwd",
+        r"\Windows\System32\drivers\etc\hosts",
+        r"C:relative.txt",
+    ] {
+        let rec = ReviewRecord {
+            path: "a.rs".into(),
+            line: 1,
+            kind: "Rust spawn".into(),
+            sha256: valid_sha.clone(),
+            reason: "ok".into(),
+            evidence: vec![EvidenceItem {
+                path: bad_path.into(),
+                sha256: out_sha.clone(),
+            }],
+        };
+        assert!(!review_evidence_matches(repo.path(), &rec), "{bad_path}");
+    }
+    let _ = fs::remove_file(&outside);
+}

@@ -13,48 +13,32 @@ cargo run --locked --offline --bin winwatch-process-starts -- --audit-background
 cargo test --locked --offline --test process_starts
 ```
 
-Rust source inspection uses the finite `winwatch-source-lexer` helper built in
-this checkout's `target/source-lexer/bin` directory (`.exe` on Windows). It is portable
-and consumes only the supplied source on stdin. It does not run a recorder or
-inspect operating processes. No installed or PATH provider is selected and the
-reader does not build on demand. A missing helper, failed invocation or malformed
-response refuses inspection. Run the build from the repository root. The lexer
-manifest compiles the shared source without external dependencies. The command
-selects the compiler host even when Cargo has a configured build target. Cargo
-keeps intermediate products under the explicit target directory and places the
-release executable in the checkout-local root's `bin` directory for the reader.
+Rust source inspection uses the shared in-process `winwatch::source_lexer` module
+directly inside `winwatch-process-starts`, and is also packaged as the standalone
+portable `winwatch-source-lexer` binary (`tools/source-lexer/Cargo.toml`) without
+external dependencies. It consumes only source text, never runs a recorder or inspects
+operating processes, skips comments, handles nested block comments and hashed raw
+strings, and retains unclosed-input refusals. This is a lexical source check, not a
+Rust compiler.
 
-The existing Python AST analysis and Rust candidate/argument/literal analysis
-remain in the reader. Python supplies its own Unicode `\s`, `\w` and `\d`
-classifications per character to the native lexical producer, preserving the
-receiving interpreter's Unicode version. The helper returns ordered character
-spans and string markers; Python slices the original text, preserving raw
-spellings and Unicode character offsets. It skips comments, handles nested block
-comments and hashed raw strings, and retains the existing unclosed-input refusals.
-This is a lexical source check, not a Rust compiler.
+The standalone `winwatch-source-lexer` binary exposes a finite versioned stdin/stdout
+protocol with an eight-byte `WSLXRQ1`/LF header, a little-endian u64 character count,
+then one u32 code point and one classification byte per character (space=1, word=2,
+decimal=4). The response has `WSLXRS1`/LF, the source character count, token count, and
+u64 start/end plus a 0/1 string marker per token. Exact lengths, source count, marker
+values and ordered nonempty spans are checked before any tokens are accepted.
 
-The private versioned stdin protocol has an eight-byte `WSLXRQ1`/LF header, a
-little-endian u64 character count, then one u32 code point and one classification
-byte per character (space=1, word=2, decimal=4). The response has `WSLXRS1`/LF,
-the source character count, token count, and u64 start/end plus a 0/1 string marker
-per token. Exact lengths, source count, marker values and ordered nonempty spans
-are checked before any candidates are accepted. This protocol carries source
-only and supplies no operating authority or provider provenance.
-
-Focused controls after the normal helper build are:
+Focused Rust unit and integration controls are:
 
 ```sh
-python -B tools/test_native_source_adapter.py
-python -B tools/test_native_source_lexer.py
+cargo test --locked --offline --lib source_lexer::tests
+cargo test --locked --offline --test process_starts
+cargo build --locked --offline --manifest-path tools/source-lexer/Cargo.toml
 ```
 
-The adapter tests use synthetic responses and do not launch the helper. Native
-parity tests use the actual source-built helper against retained authored
-token/Site expectations, the prior test-only lexical oracle, Unicode and malformed
-inputs, and deterministic mixed-source cases. Rust unit tests are also available
-through the normal package test graph with `cargo test --locked --offline --release
---lib source_lexer::tests`. That command includes the existing development graph;
-it does not waive dependency or resource qualification.
+These tests verify Rust and Python site scanning, lexer parity and malformed-input
+refusals, review evidence matching, and Git range selection without executing target
+sources.
 
 `--all` selects every tracked Python and Rust source. Changed-file inspection
 includes untracked, staged and unstaged sources, case-variant extensions and
