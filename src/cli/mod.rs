@@ -1,0 +1,78 @@
+//! CLI argument parsing and subcommand dispatch for the `winwatch` binary.
+
+use crate::census::windows as census;
+use crate::watcher::daemon;
+use crate::watcher::state::POLL_MS;
+
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status | processes --image NAME [--json]";
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Run { poll_ms: u64, consoles: bool },
+    Recent { minutes: u64, consoles: bool },
+    Status,
+    Processes,
+}
+
+pub fn parse_options(args: &[String]) -> Result<Action, String> {
+    let (verb, tail) = args.split_first().ok_or(USAGE)?;
+    if verb == "processes" {
+        // This command's parser checks its own selector/options before collecting anything.
+        return Ok(Action::Processes);
+    }
+    if verb == "status" && tail.is_empty() {
+        return Ok(Action::Status);
+    }
+    let numeric_flag = match verb.as_str() {
+        "run" => "--poll-ms",
+        "recent" => "--minutes",
+        _ => return Err(USAGE.into()),
+    };
+    let mut number = None;
+    let mut consoles = false;
+    let mut tail = tail.iter();
+    while let Some(arg) = tail.next() {
+        if arg == "--consoles" && !consoles {
+            consoles = true;
+        } else if arg == numeric_flag && number.is_none() {
+            let value = tail
+                .next()
+                .ok_or_else(|| format!("{numeric_flag} requires an unsigned integer"))?;
+            number = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("{numeric_flag} requires an unsigned integer"))?,
+            );
+        } else {
+            return Err(format!("unexpected or repeated option: {arg}"));
+        }
+    }
+    Ok(if verb == "run" {
+        Action::Run {
+            poll_ms: number.unwrap_or(POLL_MS).clamp(20, 5000),
+            consoles,
+        }
+    } else {
+        Action::Recent {
+            minutes: number.unwrap_or(60),
+            consoles,
+        }
+    })
+}
+
+pub fn run_main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let action = match parse_options(&args) {
+        Ok(action) => action,
+        Err(error) => {
+            eprintln!("winwatch: {error}");
+            return 2;
+        }
+    };
+    match action {
+        Action::Run { poll_ms, consoles } => daemon::run(poll_ms, consoles),
+        Action::Recent { minutes, consoles } => daemon::recent(minutes, consoles),
+        Action::Status => daemon::status(),
+        Action::Processes => census::run(&args[1..]),
+    }
+}

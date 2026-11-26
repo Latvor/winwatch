@@ -159,6 +159,14 @@ unsafe extern "system" {
     pub fn GetFileInformationByHandle(file: Handle, info: *mut ByHandleFileInformation) -> i32;
 }
 
+/// Returns the current system time as Win32 FILETIME ticks (100 ns intervals since 1601).
+pub fn now_ticks() -> u64 {
+    let mut ft = FileTime::default();
+    // SAFETY: writes one FILETIME.
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    ft.ticks()
+}
+
 /// Returns the `(volume_serial, file_index_high, file_index_low)` identity of an open file handle.
 pub fn file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;

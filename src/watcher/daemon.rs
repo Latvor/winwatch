@@ -1,0 +1,402 @@
+//! Resident Windows WinEvent daemon, polling coordinator, and `recent`/`status` subcommand handlers.
+
+use crate::platform::ffi::{self, *};
+use crate::record::{iso, js, js_opt};
+use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, ROLL_BYTES, WINDOW_GENERATIONS, recent_from};
+use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot};
+use crate::watcher::state::{
+    CONSOLE_CLASSES, CONSOLE_CMDLINE, NOISE, Polling, Shared, ShowTime, TERMINAL_IMAGES,
+    WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console, window_owner,
+};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+pub(crate) fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("WINWATCH_HOME") {
+        return PathBuf::from(h);
+    }
+    let user = std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    user.join(".pillars").join("winwatch")
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Holds `dir/winwatch.lock` open with no sharing for the life of the process; None when another winwatch holds it.
+fn single_instance(dir: &Path) -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let p = wide(&dir.join("winwatch.lock").to_string_lossy());
+    // SAFETY: a null-terminated path; the handle is kept open on purpose until exit.
+    let h = unsafe {
+        CreateFileW(
+            p.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(32) {
+            Ok(None) // ERROR_SHARING_VIOLATION: a resident already owns the lock.
+        } else {
+            Err(error)
+        }
+    } else {
+        // SAFETY: ownership of the successfully created handle transfers once.
+        Ok(Some(unsafe { OwnedHandle::from_raw_handle(h) }))
+    }
+}
+
+pub(crate) fn own_start_time() -> u64 {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle; GetProcessTimes writes four FILETIMEs.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } != 0 {
+        c.ticks()
+    } else {
+        0
+    }
+}
+
+/// One poll: new processes go into the table, and each new console host is kept with its client (and written,
+/// with `--consoles`). With `named` (a toolhelp snapshot), processes not yet named are named from it.
+pub(crate) fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool) {
+    let list = match pids() {
+        Ok(list) => list,
+        Err(error) => {
+            let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.errors += 1;
+            log.last_error = Some(format!("process enumeration: {error}"));
+            return; // An unavailable observation supplies no evidence of process exits.
+        }
+    };
+    let t = ShowTime {
+        wall: ffi::now_ticks(),
+        elapsed: Instant::now(),
+    };
+    let empty = HashMap::new();
+    let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = table.update(&list, named.unwrap_or(&empty), t.wall, &mut read_process);
+    if let Some(named) = named {
+        table.fill(named);
+    }
+    if baseline {
+        return;
+    }
+    for host in fresh.iter().filter(|p| p.is_console_host()) {
+        let client = table.find(host.ppid, host.start).cloned();
+        let line = s.log_consoles.then(|| {
+            let cut = Some(CONSOLE_CMDLINE);
+            let chain = client
+                .as_ref()
+                .map(|c| table.chain_cut(c, cut))
+                .unwrap_or_default();
+            format!(
+                "{{\"kind\":\"console-host\",\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
+                js(&iso(t.wall)),
+                host.json(),
+                client.as_ref().map_or_else(
+                    || format!("{{\"pid\":{},\"unknown\":true}}", host.ppid),
+                    |c| c.json_cut(cut)
+                ),
+                chain.join(",")
+            )
+        });
+        let mut consoles = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
+        remember_console(&mut consoles, (t, host.clone(), client));
+        drop(consoles);
+        let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.consoles += 1;
+        if let Some(line) = line {
+            log.write("consoles.jsonl", CONSOLE_ROLL_BYTES, 1, &line);
+        }
+    }
+}
+
+fn text(hwnd: Hwnd, class: bool) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: the buffer length is passed.
+    let n = unsafe {
+        if class {
+            GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+        } else {
+            GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+        }
+    };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+unsafe extern "system" fn on_show(
+    _hook: Handle,
+    _event: u32,
+    hwnd: Hwnd,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _ms: u32,
+) {
+    if hwnd.is_null() || object != 0 || child != 0 {
+        return;
+    }
+    let Some(s) = SHARED.get() else { return };
+    // SAFETY: plain queries on a window handle the system gave; a stale one makes them fail, not fault.
+    let (root, visible, pid) = unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (
+            GetAncestor(hwnd, GA_ROOT) == hwnd,
+            IsWindowVisible(hwnd) != 0,
+            pid,
+        )
+    };
+    if !root || !visible || pid == 0 || pid == s.me {
+        return;
+    }
+    let class = text(hwnd, true);
+    if NOISE.contains(&class.as_str()) {
+        return;
+    }
+    let t = ShowTime {
+        wall: ffi::now_ticks(),
+        elapsed: Instant::now(),
+    };
+    {
+        let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
+        if !record_show(&mut shown, hwnd as usize, t) {
+            return;
+        }
+    }
+    record_window(s, hwnd, pid, class, t.wall);
+}
+
+fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
+    let mut rect = Rect::default();
+    // SAFETY: plain queries on the window handle.
+    let (style, exstyle) = unsafe {
+        GetWindowRect(hwnd, &mut rect);
+        (
+            GetWindowLongPtrW(hwnd, GWL_STYLE),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+        )
+    };
+    let mut table = s.table.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = window_owner(&mut table, pid, t, &mut read_process, &mut || {
+        let mut current_pid = 0;
+        // SAFETY: a read-only window query; a destroyed window leaves no matching owner.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) };
+        current_pid
+    });
+    let chain = owner.as_ref().map(|o| table.chain(o)).unwrap_or_default();
+    let image = owner
+        .as_ref()
+        .map(|o| o.image.to_ascii_lowercase())
+        .unwrap_or_default();
+    let consoleish =
+        CONSOLE_CLASSES.contains(&class.as_str()) || TERMINAL_IMAGES.contains(&image.as_str());
+    let title = consoleish.then(|| text(hwnd, false));
+    let (consoles, omitted) = if consoleish {
+        let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<_> = list
+            .iter()
+            .filter(|c| in_console_lookback(c.0.wall, c.1.start, t))
+            .collect();
+        candidates.sort_by_key(|c| c.0.wall);
+        let (kept, omitted) = nearest(candidates, WINDOW_CONSOLES);
+        let kept = kept
+            .into_iter()
+            .map(|(at, host, client)| {
+                format!(
+                    "{{\"at\":{},\"host\":{},\"client\":{},\"chain\":[{}]}}",
+                    js(&iso(at.wall)),
+                    host.json(),
+                    client
+                        .as_ref()
+                        .map_or_else(|| "null".to_string(), Proc::json),
+                    client
+                        .as_ref()
+                        .map(|c| table.chain(c))
+                        .unwrap_or_default()
+                        .join(",")
+                )
+            })
+            .collect::<Vec<_>>();
+        (kept, omitted)
+    } else {
+        (Vec::new(), 0)
+    };
+    drop(table);
+    let line = format!(
+        "{{\"kind\":\"window\",\"at\":{},\"hwnd\":\"{:#x}\",\"class\":{},\"title\":{},\"rect\":[{},{},{},{}],\"style\":\"{:#x}\",\"exstyle\":\"{:#x}\",\"owner\":{},\"chain\":[{}],\"consoles\":[{}],\"consoles_omitted\":{}}}",
+        js(&iso(t)),
+        hwnd as usize,
+        js(&class),
+        js_opt(title.as_deref()),
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        style as usize as u32,
+        exstyle as usize as u32,
+        owner
+            .as_ref()
+            .map_or_else(|| format!("{{\"pid\":{pid},\"unknown\":true}}"), Proc::json),
+        chain.join(","),
+        consoles.join(","),
+        omitted
+    );
+    let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    log.windows += 1;
+    log.write("windows.jsonl", ROLL_BYTES, WINDOW_GENERATIONS, &line);
+}
+
+pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
+    let dir = home();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("winwatch: cannot make {}: {e}", dir.display());
+        return 1;
+    }
+    let _lock = match single_instance(&dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            println!(
+                "{} another winwatch holds the lock; exiting",
+                iso(ffi::now_ticks())
+            );
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("winwatch: {}: {error}", dir.join("winwatch.lock").display());
+            return 1;
+        }
+    };
+    let shared = Shared {
+        table: Mutex::new(Table::default()),
+        consoles: Mutex::new(VecDeque::new()),
+        shown: Mutex::new(HashMap::new()),
+        log: Mutex::new(Log {
+            dir: dir.clone(),
+            windows: 0,
+            consoles: 0,
+            errors: 0,
+            last_error: None,
+        }),
+        log_consoles,
+        // SAFETY: no arguments.
+        me: unsafe { GetCurrentProcessId() },
+        me_start: own_start_time(),
+    };
+    if SHARED.set(shared).is_err() {
+        return 1;
+    }
+    let s = SHARED.get().expect("set");
+    let started = ffi::now_ticks();
+    poll(s, Some(&snapshot()), true);
+    // Ensure this thread owns a Win32 message queue before spawning the polling thread so
+    // an unexpected polling exit can wake the message loop via PostThreadMessageW.
+    let main_tid = unsafe { GetCurrentThreadId() };
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    unsafe {
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+    // SAFETY: the hook procedure lives for the process; this thread pumps its messages until the process ends.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            on_show,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_null() {
+        eprintln!("winwatch: SetWinEventHook failed (is this an interactive desktop?)");
+        return 1;
+    }
+    let polling_exited = Arc::new(AtomicBool::new(false));
+    let polling_exited_bg = Arc::clone(&polling_exited);
+    let poller = std::thread::spawn(move || {
+        struct ExitSignal {
+            main_tid: u32,
+            exited: Arc<AtomicBool>,
+        }
+        impl Drop for ExitSignal {
+            fn drop(&mut self) {
+                self.exited.store(true, Ordering::SeqCst);
+                // SAFETY: posts WM_QUIT to wake the main thread's message loop if polling exits or panics.
+                unsafe {
+                    PostThreadMessageW(self.main_tid, WM_QUIT, 0, 0);
+                }
+            }
+        }
+        let _signal = ExitSignal {
+            main_tid,
+            exited: polling_exited_bg,
+        };
+        Polling::new(poll_ms).run(s, &dir, started);
+    });
+    println!(
+        "{} winwatch {} recording to {}",
+        iso(ffi::now_ticks()),
+        s.me,
+        home().display()
+    );
+    if polling_exited.load(Ordering::SeqCst) {
+        let _ = poller.join();
+        eprintln!("winwatch: polling thread exited unexpectedly");
+        return 1;
+    }
+    unsafe {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if polling_exited.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+    if polling_exited.load(Ordering::SeqCst) || poller.is_finished() {
+        let _ = poller.join();
+        eprintln!("winwatch: polling thread exited unexpectedly");
+        return 1;
+    }
+    0
+}
+
+pub fn recent(minutes: u64, consoles: bool) -> i32 {
+    let (n, since) = match recent_from(&home(), ffi::now_ticks(), minutes, consoles, |line| {
+        println!("{line}")
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("winwatch: {error}");
+            return 1;
+        }
+    };
+    eprintln!("winwatch: {n} record(s) since {since}");
+    0
+}
+
+pub fn status() -> i32 {
+    match fs::read_to_string(home().join("state.json")) {
+        Ok(s) => {
+            print!("{s}");
+            0
+        }
+        Err(e) => {
+            eprintln!("winwatch: no state ({e})");
+            1
+        }
+    }
+}

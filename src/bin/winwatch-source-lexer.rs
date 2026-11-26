@@ -1,6 +1,6 @@
 //! Finite source-only lexer for the Python process-start checker; no OS probes.
 use std::io::{self, Read, Write};
-#[path = "../source_lexer.rs"]
+#[path = "../lexer/mod.rs"]
 mod source_lexer;
 
 use source_lexer::{decode_request, encode_response, tokenize};

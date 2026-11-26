@@ -198,7 +198,7 @@ impl Reading {
         mut read: impl FnMut(u32) -> Info,
         elapsed: impl Fn() -> Duration,
     ) -> Result<Self, String> {
-        let started_at = crate::now();
+        let started_at = crate::platform::ffi::now_ticks();
         let named = snapshot()?;
         let mut rows = HashMap::with_capacity(named.len());
         for (pid, (parent_pid, snapshot_image)) in named {
@@ -223,7 +223,7 @@ impl Reading {
                     image,
                     image_source,
                     info,
-                    sampled_at: crate::now(),
+                    sampled_at: crate::platform::ffi::now_ticks(),
                 },
             );
         }
@@ -236,7 +236,7 @@ impl Reading {
             rows,
             selection,
             started_at,
-            finished_at: crate::now(),
+            finished_at: crate::platform::ffi::now_ticks(),
         })
     }
 
