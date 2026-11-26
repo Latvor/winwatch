@@ -8,7 +8,7 @@
     "evidence": [
       {
         "path": "Cargo.toml",
-        "sha256": "dce3e7ace741ea96087cee02909659cf95f574a08b1498bd9508eb0f116fb426"
+        "sha256": "3c9e6d7f774f4ecd4c94ea715f43357a1b5aec46d07b74a89ef2125946f8f37a"
       }
     ]
   },
@@ -21,7 +21,7 @@
     "evidence": [
       {
         "path": "Cargo.toml",
-        "sha256": "dce3e7ace741ea96087cee02909659cf95f574a08b1498bd9508eb0f116fb426"
+        "sha256": "3c9e6d7f774f4ecd4c94ea715f43357a1b5aec46d07b74a89ef2125946f8f37a"
       }
     ]
   }

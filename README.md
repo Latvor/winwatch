@@ -104,7 +104,7 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 ## Build and check
 
 The recorder has no external Rust dependencies. The qualification example uses the
-published `lineup-storage` JSON and SHA-256 APIs as a pinned development dependency;
+published `lineup-contract` JSON and SHA-256 APIs as a pinned development dependency;
 it does not copy them or add them to the installed recorder.
 
 ```

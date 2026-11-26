@@ -96,6 +96,21 @@ pub struct Rect {
 }
 
 #[repr(C)]
+#[derive(Default)]
+pub struct ByHandleFileInformation {
+    pub dw_file_attributes: u32,
+    pub ft_creation_time: FileTime,
+    pub ft_last_access_time: FileTime,
+    pub ft_last_write_time: FileTime,
+    pub dw_volume_serial_number: u32,
+    pub n_file_size_high: u32,
+    pub n_file_size_low: u32,
+    pub n_number_of_links: u32,
+    pub n_file_index_high: u32,
+    pub n_file_index_low: u32,
+}
+
+#[repr(C)]
 pub struct Msg {
     pub hwnd: Hwnd,
     pub message: u32,
@@ -141,6 +156,23 @@ unsafe extern "system" {
         flags: u32,
         template: Handle,
     ) -> Handle;
+    pub fn GetFileInformationByHandle(file: Handle, info: *mut ByHandleFileInformation) -> i32;
+}
+
+/// Returns the `(volume_serial, file_index_high, file_index_low)` identity of an open file handle.
+pub fn file_identity(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file` owns a live OS file handle and `info` is a valid writable output struct.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dw_volume_serial_number,
+        info.n_file_index_high,
+        info.n_file_index_low,
+    ))
 }
 
 #[link(name = "ntdll")]

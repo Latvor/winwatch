@@ -36,7 +36,6 @@ use winwatch::{ffi, procs, record};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -688,36 +687,14 @@ fn run(poll_ms: u64, log_consoles: bool) -> i32 {
     0
 }
 
-/// The `"at"` of a record line, as written by this tool.
-fn line_at(line: &str) -> Option<&str> {
-    let i = line.find("\"at\":\"")? + 6;
-    line.get(i..i + 24)
+/// The top-level `"at"` timestamp string of a JSON record line.
+fn line_at(line: &str) -> Option<String> {
+    let value = winwatch::process_starts::parse_json(line).ok()?;
+    value.get("at")?.as_str().map(str::to_owned)
 }
 
 fn record_file_identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileInfo {
-        attributes: u32,
-        creation: FileTime,
-        access: FileTime,
-        write: FileTime,
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
-    }
-    let mut info = FileInfo::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((info.volume, info.index_high, info.index_low))
+    ffi::file_identity(file)
 }
 
 fn record_read_error(path: &Path, error: std::io::Error) -> std::io::Error {
@@ -776,7 +753,10 @@ fn recent_from(
             ));
         }
         for line in body.lines() {
-            if line_at(line).is_some_and(|a| a >= since.as_str() && a <= until.as_str()) {
+            if line_at(line)
+                .as_deref()
+                .is_some_and(|a| a >= since.as_str() && a <= until.as_str())
+            {
                 emit(line);
                 n += 1;
             }
@@ -1725,6 +1705,36 @@ mod tests {
             "{{\"kind\":\"window\",\"at\":{},\"x\":1}}",
             js(&iso(record::UNIX_EPOCH_TICKS))
         );
-        assert_eq!(line_at(&l), Some("1970-01-01T00:00:00.000Z"));
+        assert_eq!(line_at(&l).as_deref(), Some("1970-01-01T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn line_at_parses_reordered_keys_and_escaped_strings() {
+        let reordered_with_nested = r#"{"consoles":[{"at":"1999-01-01T00:00:00.000Z"}],"owner":{"at":"1998-01-01T00:00:00.000Z"},"title":"quoted \"at\":\"1997-01-01T00:00:00.000Z\" \\ tail","at" : "2026-10-17T08:30:00.123Z","kind":"window"}"#;
+        assert_eq!(
+            line_at(reordered_with_nested).as_deref(),
+            Some("2026-10-17T08:30:00.123Z")
+        );
+
+        let unicode_escaped = r#"{"x":"a\nb","\u0061t":"2026-10-17T08:30:00.123\u005a"}"#;
+        assert_eq!(
+            line_at(unicode_escaped).as_deref(),
+            Some("2026-10-17T08:30:00.123Z")
+        );
+
+        // Nested-only, non-string, duplicate-key, and malformed JSON lines return None.
+        assert_eq!(
+            line_at(r#"{"owner":{"at":"2026-10-17T08:30:00.123Z"}}"#),
+            None
+        );
+        assert_eq!(line_at(r#"{"at":12345}"#), None);
+        assert_eq!(
+            line_at(r#"{"at":"2026-10-17T08:30:00.123Z","at":"2026-10-17T08:31:00.000Z"}"#),
+            None
+        );
+        assert_eq!(
+            line_at("not valid json \"at\":\"2026-10-17T08:30:00.123Z\""),
+            None
+        );
     }
 }

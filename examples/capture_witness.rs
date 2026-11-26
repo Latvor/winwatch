@@ -1,5 +1,5 @@
 //! A bounded, owned window encounter. It does not start or modify a recorder.
-use lineup_storage::{
+use lineup_contract::{
     evidence_hash::Sha256,
     json::{self, J},
 };
@@ -7,7 +7,7 @@ use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -82,25 +82,10 @@ struct WindowClass {
     menu: *const u16,
     name: *const u16,
 }
-#[repr(C)]
-#[derive(Default)]
-struct FileInfo {
-    attributes: u32,
-    creation: FileTime,
-    access: FileTime,
-    write: FileTime,
-    volume: u32,
-    size_high: u32,
-    size_low: u32,
-    links: u32,
-    index_high: u32,
-    index_low: u32,
-}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
-    fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
 }
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -378,11 +363,7 @@ impl Key {
     }
 }
 fn file_identity(file: &File) -> R<(u32, u32, u32)> {
-    let mut info = FileInfo::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err("stream identity unavailable".into());
-    }
-    Ok((info.volume, info.index_high, info.index_low))
+    winwatch::ffi::file_identity(file).map_err(|_| "stream identity unavailable".into())
 }
 struct Tail {
     file: File,
