@@ -2,18 +2,21 @@
 
 use crate::platform::ffi::{self, *};
 use crate::record::{iso, js, js_opt};
-use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, ROLL_BYTES, WINDOW_GENERATIONS, recent_from};
+use crate::watcher::log::{
+    CONSOLE_ROLL_BYTES, Log, ROLL_BYTES, WINDOW_GENERATIONS, recent_from, write_state_atomic,
+};
 use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot};
 use crate::watcher::state::{
-    CONSOLE_CLASSES, CONSOLE_CMDLINE, NOISE, Polling, Shared, ShowTime, TERMINAL_IMAGES,
-    WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console, window_owner,
+    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, Shared, ShowTime,
+    TERMINAL_IMAGES, WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
+    window_owner,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
@@ -344,7 +347,7 @@ pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
             main_tid,
             exited: polling_exited_bg,
         };
-        Polling::new(poll_ms).run(s, &dir, started);
+        run_polling(Polling::new(poll_ms), s, &dir, started);
     });
     println!(
         "{} winwatch {} recording to {}",
@@ -398,5 +401,147 @@ pub fn status() -> i32 {
             eprintln!("winwatch: no state ({e})");
             1
         }
+    }
+}
+
+pub(crate) fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
+    let tracked = s
+        .table
+        .lock()
+        .map(|t| t.alive.len() + t.dead.len())
+        .unwrap_or(0);
+    let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    let body = format!(
+        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{}}}\n",
+        s.me,
+        s.me_start,
+        js(&iso(started)),
+        js(&iso(ffi::now_ticks())),
+        c.polls,
+        c.poll_us / u128::from(c.polls.max(1)),
+        c.fills,
+        c.fill_us / u128::from(c.fills.max(1)),
+        tracked,
+        log.windows,
+        log.consoles,
+        s.log_consoles,
+        log.errors,
+        js_opt(log.last_error.as_deref())
+    );
+    drop(log);
+    write_state_atomic(dir, &body, &s.log);
+}
+
+fn run_polling(mut polling: Polling, shared: &Shared, dir: &Path, started: u64) {
+    loop {
+        let t0 = Instant::now();
+        if polling.fill.elapsed() >= Duration::from_secs(FILL_S) {
+            poll(shared, Some(&snapshot()), false);
+            polling.costs.fills += 1;
+            polling.costs.fill_us += t0.elapsed().as_micros();
+            polling.fill = Instant::now();
+        } else {
+            poll(shared, None, false);
+            polling.costs.polls += 1;
+            polling.costs.poll_us += t0.elapsed().as_micros();
+        }
+        let beat_now = Instant::now();
+        if polling.heartbeat_due(beat_now) {
+            heartbeat(shared, dir, started, &polling.costs);
+            polling.mark_heartbeat(beat_now);
+        }
+        std::thread::sleep(Duration::from_millis(polling.poll_ms).saturating_sub(t0.elapsed()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("daemon-{name}-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn log(&self) -> Log {
+            Log {
+                dir: self.0.clone(),
+                windows: 0,
+                consoles: 0,
+                errors: 0,
+                last_error: None,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn recording_reports_heartbeat_failure_and_cleans_its_temporary_file() {
+        let fixture = Fixture::new("heartbeat-error");
+        fs::create_dir(fixture.0.join("state.json")).unwrap();
+        let shared = Shared {
+            table: Mutex::new(Table::default()),
+            consoles: Mutex::new(VecDeque::new()),
+            shown: Mutex::new(HashMap::new()),
+            log: Mutex::new(fixture.log()),
+            log_consoles: false,
+            me: std::process::id(),
+            me_start: own_start_time(),
+        };
+        heartbeat(
+            &shared,
+            &fixture.0,
+            ffi::now_ticks(),
+            &Costs {
+                polls: 0,
+                poll_us: 0,
+                fills: 0,
+                fill_us: 0,
+            },
+        );
+        let log = shared.log.lock().unwrap();
+        assert_eq!(log.errors, 1, "failed heartbeat rename must be reported");
+        assert!(log.last_error.as_deref().unwrap().contains("state.json"));
+        assert!(!fixture.0.join("state.json.tmp").exists());
+    }
+
+    #[test]
+    fn cached_own_start_time_is_nonzero_and_reused_by_heartbeat() {
+        let start = own_start_time();
+        assert_ne!(start, 0);
+        let fixture = Fixture::new("heartbeat-cached-start");
+        let shared = Shared {
+            table: Mutex::new(Table::default()),
+            consoles: Mutex::new(VecDeque::new()),
+            shown: Mutex::new(HashMap::new()),
+            log: Mutex::new(fixture.log()),
+            log_consoles: false,
+            me: std::process::id(),
+            me_start: start,
+        };
+        heartbeat(
+            &shared,
+            &fixture.0,
+            ffi::now_ticks(),
+            &Costs {
+                polls: 1,
+                poll_us: 10,
+                fills: 0,
+                fill_us: 0,
+            },
+        );
+        let body = fs::read_to_string(fixture.0.join("state.json")).unwrap();
+        assert!(body.contains(&format!("\"start\":\"{start}\"")), "{body}");
     }
 }

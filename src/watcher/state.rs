@@ -1,11 +1,9 @@
 //! Shared daemon state, console lookback cache, debounce window, polling cadence, and owner verification.
 
 use crate::record::TICKS_PER_SEC;
-use crate::watcher::daemon::poll;
-use crate::watcher::log::{Log, heartbeat};
-use crate::watcher::procs::{Info, Proc, Table, snapshot};
+use crate::watcher::log::Log;
+use crate::watcher::procs::{Info, Proc, Table};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -130,9 +128,9 @@ pub(crate) fn in_console_lookback(observed_at: u64, host_started: u64, window_at
 
 /// The resident polling participant's cadence, cost and publication progress.
 pub(crate) struct Polling {
-    poll_ms: u64,
-    costs: Costs,
-    fill: Instant,
+    pub(crate) poll_ms: u64,
+    pub(crate) costs: Costs,
+    pub(crate) fill: Instant,
     beat: Option<Instant>,
 }
 
@@ -160,28 +158,6 @@ impl Polling {
 
     pub(crate) fn mark_heartbeat(&mut self, now: Instant) {
         self.beat = Some(now);
-    }
-
-    pub(crate) fn run(mut self, shared: &Shared, dir: &Path, started: u64) {
-        loop {
-            let t0 = Instant::now();
-            if self.fill.elapsed() >= Duration::from_secs(FILL_S) {
-                poll(shared, Some(&snapshot()), false);
-                self.costs.fills += 1;
-                self.costs.fill_us += t0.elapsed().as_micros();
-                self.fill = Instant::now();
-            } else {
-                poll(shared, None, false);
-                self.costs.polls += 1;
-                self.costs.poll_us += t0.elapsed().as_micros();
-            }
-            let beat_now = Instant::now();
-            if self.heartbeat_due(beat_now) {
-                heartbeat(shared, dir, started, &self.costs);
-                self.mark_heartbeat(beat_now);
-            }
-            std::thread::sleep(Duration::from_millis(self.poll_ms).saturating_sub(t0.elapsed()));
-        }
     }
 }
 

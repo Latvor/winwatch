@@ -1,11 +1,11 @@
 //! Rotating JSONL record storage, atomic heartbeat publishing, and bounded recent-record reads.
 
 use crate::platform::ffi;
-use crate::record::{TICKS_PER_SEC, iso, js, js_opt};
-use crate::watcher::state::{Costs, Shared};
+use crate::record::{TICKS_PER_SEC, iso};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const ROLL_BYTES: u64 = 8 << 20;
 /// Older window files kept: `windows.jsonl.1` (newest) to `windows.jsonl.<WINDOW_GENERATIONS>`.
@@ -77,36 +77,12 @@ pub(crate) fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<(
     fs::rename(dir.join(name), &first)
 }
 
-pub(crate) fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
-    let tracked = s
-        .table
-        .lock()
-        .map(|t| t.alive.len() + t.dead.len())
-        .unwrap_or(0);
-    let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
-    let body = format!(
-        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{}}}\n",
-        s.me,
-        s.me_start,
-        js(&iso(started)),
-        js(&iso(ffi::now_ticks())),
-        c.polls,
-        c.poll_us / u128::from(c.polls.max(1)),
-        c.fills,
-        c.fill_us / u128::from(c.fills.max(1)),
-        tracked,
-        log.windows,
-        log.consoles,
-        s.log_consoles,
-        log.errors,
-        js_opt(log.last_error.as_deref())
-    );
-    drop(log);
+pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &Mutex<Log>) {
     let tmp = dir.join("state.json.tmp");
     let path = dir.join("state.json");
     let result = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path));
     if let Err(error) = result {
-        let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
         log.error(&path, &error);
         if let Err(cleanup) = fs::remove_file(&tmp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
@@ -208,11 +184,7 @@ pub(crate) fn recent_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record;
-    use crate::watcher::daemon::own_start_time;
-    use crate::watcher::procs::Table;
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::Mutex;
+    use crate::record::{self, js};
 
     struct Fixture(PathBuf);
 
@@ -518,65 +490,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&archive).unwrap(), "retained archive\n");
         assert_eq!(fs::read_to_string(&source).unwrap(), "current record\n");
         drop(held);
-    }
-
-    #[test]
-    fn recording_reports_heartbeat_failure_and_cleans_its_temporary_file() {
-        let fixture = Fixture::new("heartbeat-error");
-        fs::create_dir(fixture.0.join("state.json")).unwrap();
-        let shared = Shared {
-            table: Mutex::new(Table::default()),
-            consoles: Mutex::new(VecDeque::new()),
-            shown: Mutex::new(HashMap::new()),
-            log: Mutex::new(fixture.log()),
-            log_consoles: false,
-            me: std::process::id(),
-            me_start: own_start_time(),
-        };
-        heartbeat(
-            &shared,
-            &fixture.0,
-            ffi::now_ticks(),
-            &Costs {
-                polls: 0,
-                poll_us: 0,
-                fills: 0,
-                fill_us: 0,
-            },
-        );
-        let log = shared.log.lock().unwrap();
-        assert_eq!(log.errors, 1, "failed heartbeat rename must be reported");
-        assert!(log.last_error.as_deref().unwrap().contains("state.json"));
-        assert!(!fixture.0.join("state.json.tmp").exists());
-    }
-
-    #[test]
-    fn cached_own_start_time_is_nonzero_and_reused_by_heartbeat() {
-        let start = own_start_time();
-        assert_ne!(start, 0);
-        let fixture = Fixture::new("heartbeat-cached-start");
-        let shared = Shared {
-            table: Mutex::new(Table::default()),
-            consoles: Mutex::new(VecDeque::new()),
-            shown: Mutex::new(HashMap::new()),
-            log: Mutex::new(fixture.log()),
-            log_consoles: false,
-            me: std::process::id(),
-            me_start: start,
-        };
-        heartbeat(
-            &shared,
-            &fixture.0,
-            ffi::now_ticks(),
-            &Costs {
-                polls: 1,
-                poll_us: 10,
-                fills: 0,
-                fill_us: 0,
-            },
-        );
-        let body = fs::read_to_string(fixture.0.join("state.json")).unwrap();
-        assert!(body.contains(&format!("\"start\":\"{start}\"")), "{body}");
     }
 
     #[test]
