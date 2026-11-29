@@ -75,6 +75,23 @@ fn an_unreadable_history_is_reported() {
 }
 
 #[test]
+fn a_late_history_failure_keeps_stdout_empty() {
+    let fixture = Fixture::new();
+    let row = "{\"at\":\"2000-01-01T00:00:00.000Z\",\"id\":\"archived\"}\n";
+    fs::write(fixture.0.join("windows.jsonl.1"), row).unwrap();
+    fs::write(fixture.0.join("windows.jsonl"), "{").unwrap();
+    let args = ["recent", "--minutes", "18446744073709551615"];
+    let failed = fixture.invoke(&args);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete record append"));
+    fs::remove_file(fixture.0.join("windows.jsonl")).unwrap();
+    let complete = fixture.invoke(&args);
+    assert_eq!(complete.status.code(), Some(0));
+    assert_eq!(String::from_utf8(complete.stdout).unwrap().trim_end(), row.trim_end());
+}
+
+#[test]
 fn a_history_open_failure_names_the_stream() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.0.join("windows.jsonl")).unwrap();
