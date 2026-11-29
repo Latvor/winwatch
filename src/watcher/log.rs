@@ -28,7 +28,7 @@ impl Log {
 
     /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
     /// `name.<keep>` (replacing it), and so on down, then `name` to `name.1`.
-    pub(crate) fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) {
+    pub(crate) fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) -> bool {
         let path = self.dir.join(name);
         let res = (|| {
             let open = || {
@@ -60,7 +60,17 @@ impl Log {
         })();
         if let Err(e) = res {
             self.error(&path, &e);
+            return false;
         }
+        true
+    }
+
+    pub(crate) fn write_window(&mut self, line: &str) -> bool {
+        if !self.write("windows.jsonl", ROLL_BYTES, WINDOW_GENERATIONS, line) {
+            return false;
+        }
+        self.windows += 1;
+        true
     }
 }
 
@@ -111,12 +121,39 @@ pub(crate) fn recent_from(
     at: u64,
     minutes: u64,
     consoles: bool,
+    emit: impl FnMut(&str),
+) -> std::io::Result<(usize, String)> {
+    recent_with(dir, at, minutes, consoles, || {}, emit)
+}
+
+fn recent_with(
+    dir: &Path,
+    at: u64,
+    minutes: u64,
+    consoles: bool,
+    row_staged: impl FnMut(),
     mut emit: impl FnMut(&str),
 ) -> std::io::Result<(usize, String)> {
+    let (rows, since) = collect_recent(dir, at, minutes, consoles, row_staged)?;
+    let mut n = 0;
+    for row in rows.lines() {
+        emit(row);
+        n += 1;
+    }
+    Ok((n, since))
+}
+
+fn collect_recent(
+    dir: &Path,
+    at: u64,
+    minutes: u64,
+    consoles: bool,
+    mut row_staged: impl FnMut(),
+) -> std::io::Result<(String, String)> {
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
     let since = iso(at.saturating_sub(span));
     let until = iso(at);
-    let mut n = 0;
+    let mut rows = String::new();
     let mut files: Vec<String> = (1..=WINDOW_GENERATIONS)
         .rev()
         .map(|k| format!("windows.jsonl.{k}"))
@@ -132,8 +169,8 @@ pub(crate) fn recent_from(
         let path = dir.join(name);
         let entry = match File::open(&path) {
             Ok(file) => {
-                let identity = record_file_identity(&file)
-                    .map_err(|error| record_read_error(&path, error))?;
+                let identity =
+                    record_file_identity(&file).map_err(|error| record_read_error(&path, error))?;
                 Some((file, identity))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -161,8 +198,9 @@ pub(crate) fn recent_from(
                 .as_deref()
                 .is_some_and(|a| a >= since.as_str() && a <= until.as_str())
             {
-                emit(line);
-                n += 1;
+                rows.push_str(line);
+                rows.push('\n');
+                row_staged();
             }
         }
     }
@@ -178,7 +216,7 @@ pub(crate) fn recent_from(
             ));
         }
     }
-    Ok((n, since))
+    Ok((rows, since))
 }
 
 #[cfg(test)]
@@ -299,6 +337,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_window_append_leaves_repeat_eligible_until_retained() {
+        use crate::watcher::state::{ShowTime, record_show};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new("repeat-after-append-error");
+        let path = fixture.0.join("windows.jsonl");
+        fs::create_dir(&path).unwrap();
+        let mut log = fixture.log();
+        let mut shown = HashMap::new();
+        let first = ShowTime {
+            wall: 0,
+            elapsed: Instant::now(),
+        };
+        assert!(!record_show(&mut shown, 17, first, || log.write_window("first")));
+        assert_eq!((log.windows, log.errors), (0, 1));
+        assert!(shown.is_empty());
+        fs::remove_dir(&path).unwrap();
+        let repeat = ShowTime {
+            elapsed: first.elapsed + Duration::from_millis(1),
+            ..first
+        };
+        assert!(record_show(&mut shown, 17, repeat, || log.write_window("repeat")));
+        assert!(!record_show(&mut shown, 17, repeat, || panic!(
+            "duplicate append"
+        )));
+        assert_eq!((log.windows, log.errors), (1, 1));
+        assert_eq!(fs::read_to_string(path).unwrap(), "repeat\n");
+    }
+
     fn completion_read(dir: &Path, emit: impl FnMut(&str)) -> std::io::Result<(usize, String)> {
         recent_from(
             dir,
@@ -319,22 +388,38 @@ mod tests {
             }
             fs::write(fixture.0.join(name), row(0)).unwrap();
             let mut rotated = false;
-            let result = completion_read(&fixture.0, |_| {
-                if !rotated {
-                    roll_files(&fixture.0, name, keep).unwrap();
-                    fs::write(
-                        fixture.0.join(name),
-                        "{\"at\":\"1970-01-02T00:00:00.000Z\"}\n",
-                    )
-                    .unwrap();
-                    rotated = true;
-                }
-            });
+            let mut stdout_only = Vec::new();
+            let result = recent_with(
+                &fixture.0,
+                record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC,
+                60,
+                true,
+                || {
+                    if !rotated {
+                        roll_files(&fixture.0, name, keep).unwrap();
+                        fs::write(
+                            fixture.0.join(name),
+                            "{\"at\":\"1970-01-02T00:00:00.000Z\"}\n",
+                        )
+                        .unwrap();
+                        rotated = true;
+                    }
+                },
+                |line| stdout_only.push(line.to_owned()),
+            );
             assert!(rotated);
             assert!(
                 result.is_err(),
                 "{name}: rotation cannot be a successful history read"
             );
+            assert!(
+                stdout_only.is_empty(),
+                "{name}: stdout exposed an unverified prefix"
+            );
+            let (count, _) =
+                completion_read(&fixture.0, |line| stdout_only.push(line.to_owned())).unwrap();
+            assert_eq!(count, keep as usize);
+            assert_eq!(stdout_only.len(), count);
         }
     }
 

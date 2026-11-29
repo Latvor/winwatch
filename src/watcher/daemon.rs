@@ -2,9 +2,7 @@
 
 use crate::platform::ffi::{self, *};
 use crate::record::{iso, js, js_opt};
-use crate::watcher::log::{
-    CONSOLE_ROLL_BYTES, Log, ROLL_BYTES, WINDOW_GENERATIONS, recent_from, write_state_atomic,
-};
+use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, recent_from, write_state_atomic};
 use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot};
 use crate::watcher::state::{
     CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, Shared, ShowTime,
@@ -173,16 +171,13 @@ unsafe extern "system" fn on_show(
         wall: ffi::now_ticks(),
         elapsed: Instant::now(),
     };
-    {
-        let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
-        if !record_show(&mut shown, hwnd as usize, t) {
-            return;
-        }
-    }
-    record_window(s, hwnd, pid, class, t.wall);
+    let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
+    record_show(&mut shown, hwnd as usize, t, || {
+        record_window(s, hwnd, pid, class, t.wall)
+    });
 }
 
-fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
+fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> bool {
     let mut rect = Rect::default();
     // SAFETY: plain queries on the window handle.
     let (style, exstyle) = unsafe {
@@ -258,8 +253,7 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) {
         omitted
     );
     let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
-    log.windows += 1;
-    log.write("windows.jsonl", ROLL_BYTES, WINDOW_GENERATIONS, &line);
+    log.write_window(&line)
 }
 
 pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {

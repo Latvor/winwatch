@@ -88,11 +88,15 @@ pub(crate) fn record_show(
     shown: &mut HashMap<usize, ShowTime>,
     window: usize,
     time: ShowTime,
+    append: impl FnOnce() -> bool,
 ) -> bool {
     if shown
         .get(&window)
         .is_some_and(|w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT)
     {
+        return false;
+    }
+    if !append() {
         return false;
     }
     shown.insert(window, time);
@@ -262,7 +266,7 @@ mod tests {
             elapsed: start,
         };
         let mut forward = HashMap::new();
-        assert!(record_show(&mut forward, 1, initial));
+        assert!(record_show(&mut forward, 1, initial, || true));
         assert!(
             !record_show(
                 &mut forward,
@@ -270,12 +274,13 @@ mod tests {
                 ShowTime {
                     wall: 1000 * TICKS_PER_SEC,
                     elapsed: start + Duration::from_secs(1),
-                }
+                },
+                || panic!("suppressed event reached the append")
             ),
             "a wall-clock jump must not shorten the repeat interval"
         );
         let mut backward = HashMap::new();
-        assert!(record_show(&mut backward, 2, initial));
+        assert!(record_show(&mut backward, 2, initial, || true));
         assert!(
             record_show(
                 &mut backward,
@@ -283,7 +288,8 @@ mod tests {
                 ShowTime {
                     wall: 90 * TICKS_PER_SEC,
                     elapsed: start + Duration::from_secs(3),
-                }
+                },
+                || true
             ),
             "a wall-clock rollback must not suppress a later event"
         );
