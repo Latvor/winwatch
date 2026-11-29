@@ -2,7 +2,7 @@
 
 use super::json::{Json, parse_json};
 use super::sha256::digest;
-use super::{EvidenceItem, GIT_TIMEOUT, ReviewRecord, Site, inspect_source, source_language};
+use super::{EvidenceItem, ReviewRecord, Site, inspect_source, source_language};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
@@ -221,10 +221,14 @@ pub fn review_covers(
 }
 
 pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    git_with_timeout(root, args, GIT_TIMEOUT)
+    git_with_limit(root, args, None)
 }
 
 pub fn git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    git_with_limit(root, args, Some(timeout))
+}
+
+fn git_with_limit(root: &Path, args: &[&str], timeout: Option<Duration>) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(root)
@@ -250,27 +254,24 @@ pub fn git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result
         }
         buf
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("git wait failed: {e}"))? {
-            Some(status) => break status,
-            None => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!(
-                        "git {:?} timed out after {}ms",
-                        args,
-                        timeout.as_millis()
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    let status = if let Some(timeout) = timeout {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("git wait failed: {e}"))? {
+                break status;
             }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("git {:?} timed out after {}ms", args, timeout.as_millis()));
+            }
+            std::thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
         }
+    } else {
+        child.wait().map_err(|e| format!("git wait failed: {e}"))?
     };
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();

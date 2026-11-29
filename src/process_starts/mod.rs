@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub const NO_WINDOW: u32 = 0x0800_0000;
 pub const FORBIDDEN: u32 = 0x18; // DETACHED_PROCESS (8) | CREATE_NEW_CONSOLE (16)
+/// Compatibility value for callers that explicitly select a Git execution limit.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,27 +1,53 @@
 [
   {
     "path": "src/process_starts/reviews.rs",
-    "line": 228,
+    "line": 232,
     "kind": "Rust Command::new",
-    "sha256": "5412c67eb91904d2698379335fd93f677c9320c18029995a8c0288f03c609ee7",
-    "reason": "Process-start Git inventory helper sets CREATE_NO_WINDOW (0x08000000) via platform::process::apply_windowless and Stdio::null() before running git with a bounded 60-second timeout.",
+    "sha256": "8a2f55a0a949f4ab58ffa517eb46217387c19cbcd0ed6c2c77788b36a80fc13d",
+    "reason": "Git inventory uses CREATE_NO_WINDOW through platform::process::apply_windowless before spawning the native child. Stdin is closed, both output streams are drained, and the child is waited.",
     "evidence": [
       {
         "path": "src/process_starts/reviews.rs",
-        "sha256": "5412c67eb91904d2698379335fd93f677c9320c18029995a8c0288f03c609ee7"
+        "sha256": "8a2f55a0a949f4ab58ffa517eb46217387c19cbcd0ed6c2c77788b36a80fc13d"
       }
     ]
   },
   {
     "path": "src/process_starts/reviews.rs",
-    "line": 236,
+    "line": 240,
     "kind": "Rust spawn",
-    "sha256": "5412c67eb91904d2698379335fd93f677c9320c18029995a8c0288f03c609ee7",
-    "reason": "Process-start Git inventory helper spawns git with CREATE_NO_WINDOW (0x08000000) via platform::process::apply_windowless, Stdio::null(), pipe reader threads, and a bounded 60-second timeout.",
+    "sha256": "8a2f55a0a949f4ab58ffa517eb46217387c19cbcd0ed6c2c77788b36a80fc13d",
+    "reason": "Git inventory uses CREATE_NO_WINDOW through platform::process::apply_windowless before spawning the native child. Stdin is closed, both output streams are drained, and the child is waited.",
     "evidence": [
       {
         "path": "src/process_starts/reviews.rs",
-        "sha256": "5412c67eb91904d2698379335fd93f677c9320c18029995a8c0288f03c609ee7"
+        "sha256": "8a2f55a0a949f4ab58ffa517eb46217387c19cbcd0ed6c2c77788b36a80fc13d"
+      }
+    ]
+  },
+  {
+    "path": "tests/cli_errors.rs",
+    "line": 26,
+    "kind": "Rust Command::new",
+    "sha256": "7ea8f426cf27c104acc3c55059d5d34169f42857801393890f5cef5b3534aaa2",
+    "reason": "The owned CLI fixture supplies CREATE_NO_WINDOW (0x08000000) before output captures and waits for the test binary, with a private WINWATCH_HOME.",
+    "evidence": [
+      {
+        "path": "tests/cli_errors.rs",
+        "sha256": "7ea8f426cf27c104acc3c55059d5d34169f42857801393890f5cef5b3534aaa2"
+      }
+    ]
+  },
+  {
+    "path": "tests/cli_errors.rs",
+    "line": 30,
+    "kind": "Rust output",
+    "sha256": "7ea8f426cf27c104acc3c55059d5d34169f42857801393890f5cef5b3534aaa2",
+    "reason": "The owned CLI fixture supplies CREATE_NO_WINDOW (0x08000000) before output captures and waits for the test binary, with a private WINWATCH_HOME.",
+    "evidence": [
+      {
+        "path": "tests/cli_errors.rs",
+        "sha256": "7ea8f426cf27c104acc3c55059d5d34169f42857801393890f5cef5b3534aaa2"
       }
     ]
   }

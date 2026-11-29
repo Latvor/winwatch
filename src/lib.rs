@@ -12,7 +12,6 @@
 pub mod census;
 #[cfg(windows)]
 pub mod cli;
-pub mod lexer;
 pub mod platform;
 pub mod process_starts;
 pub mod record;
@@ -21,6 +20,7 @@ pub mod watcher;
 
 pub use census::procfs as procfs_census;
 pub use lexer as source_lexer;
+pub use winwatch_source_lexer as lexer;
 #[cfg(windows)]
 pub use platform::ffi;
 #[cfg(windows)]

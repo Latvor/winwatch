@@ -12,4 +12,9 @@ name = "winwatch"
 version = "0.1.0"
 dependencies = [
  "lineup-contract",
+ "winwatch-source-lexer",
 ]
+
+[[package]]
+name = "winwatch-source-lexer"
+version = "0.1.0"

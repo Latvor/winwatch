@@ -31,7 +31,7 @@ values and ordered nonempty spans are checked before any tokens are accepted.
 Focused Rust unit and integration controls are:
 
 ```sh
-cargo test --locked --offline --lib source_lexer::tests
+cargo test --locked --offline --manifest-path tools/source-lexer/Cargo.toml
 cargo test --locked --offline --test process_starts
 cargo build --locked --offline --manifest-path tools/source-lexer/Cargo.toml
 ```
@@ -79,8 +79,8 @@ the same launch.
 Source type changes are inspected. Tracked source links are revisited when their
 resolved targets overlap changed paths, including target deletions and directory
 retargeting. A selected source that disappears or cannot be read fails inspection;
-normal source deletions remain excluded. Git subprocesses have a 60-second timeout
-and use windowless creation on Windows. Callers retain checkout custody because
+normal source deletions remain excluded. Git subprocesses use windowless creation on Windows and run to completion by
+default. Library callers can supply an explicit execution limit. Callers retain checkout custody because
 the reader does not freeze concurrent filesystem edits.
 
 These are source checks, not physical window observations. They do not run the

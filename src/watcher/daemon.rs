@@ -3,11 +3,10 @@
 use crate::platform::ffi::{self, *};
 use crate::record::{iso, js, js_opt};
 use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, recent_from, write_state_atomic};
-use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot};
+use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot, window_owner};
 use crate::watcher::state::{
-    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, Shared, ShowTime,
+    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, ShowTime,
     TERMINAL_IMAGES, WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
-    window_owner,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -15,6 +14,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+struct Shared {
+    table: Mutex<Table>,
+    /// (observation clocks, host, client); elapsed age bounds retention, recorded time bounds window selection.
+    consoles: Mutex<VecDeque<(ShowTime, Proc, Option<Proc>)>>,
+    shown: Mutex<HashMap<usize, ShowTime>>,
+    log: Mutex<Log>,
+    log_consoles: bool,
+    me: u32,
+    me_start: u64,
+}
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
@@ -71,7 +81,7 @@ pub(crate) fn own_start_time() -> u64 {
 
 /// One poll: new processes go into the table, and each new console host is kept with its client (and written,
 /// with `--consoles`). With `named` (a toolhelp snapshot), processes not yet named are named from it.
-pub(crate) fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool) {
+fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool) {
     let list = match pids() {
         Ok(list) => list,
         Err(error) => {
@@ -398,7 +408,7 @@ pub fn status() -> i32 {
     }
 }
 
-pub(crate) fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
+fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
     let tracked = s
         .table
         .lock()

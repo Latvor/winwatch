@@ -558,6 +558,22 @@ unsafe fn command_line(h: Handle) -> Option<String> {
     }
 }
 
+/// Read the owner on every event, even when the cache has this PID. Recheck the window after the process read;
+/// neither a changed owner nor an unreadable generation may inherit a cached image or ancestry.
+pub(crate) fn window_owner(
+    table: &mut Table,
+    pid: u32,
+    at: u64,
+    read: &mut dyn FnMut(u32) -> Info,
+    owner_pid: &mut dyn FnMut() -> u32,
+) -> Option<Proc> {
+    let info = read(pid);
+    if owner_pid() != pid {
+        return None;
+    }
+    table.observe_current(pid, at, info)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1223,5 +1239,166 @@ mod tests {
         }
         let read = t.elapsed().as_micros() / all.len().max(1) as u128;
         println!("{count} pids: list {list} us; snapshot {snap} us; read {read} us each");
+    }
+
+    fn cached_owner(gone: Option<u64>) -> Table {
+        let old = Proc {
+            pid: 70648,
+            ppid: 32720,
+            start: 134_368_754_092_362_087,
+            image: "chrome.exe".into(),
+            path: Some("old/chrome.exe".into()),
+            cmdline: Some("old chrome arguments".into()),
+            seen: 134_368_754_092_362_088,
+            gone: None,
+        };
+        let mut table = Table::default();
+        table.alive.insert(old.pid, old);
+        if let Some(at) = gone {
+            table.update(&[], &HashMap::new(), at, &mut |_| {
+                panic!("an empty process snapshot must not read a process")
+            });
+        }
+        table
+    }
+
+    fn native_owner() -> Info {
+        Info {
+            start: 134_368_756_073_753_820,
+            exit: Some(0),
+            ppid: Some(128596),
+            path: Some("owned/native_test.exe".into()),
+            cmdline: Some("native_test safe_control".into()),
+            ..Info::default()
+        }
+    }
+
+    #[test]
+    fn window_owner_reads_past_both_dead_and_live_cached_generations() {
+        let at = 134_368_756_074_520_000;
+        for gone in [None, Some(134_368_755_000_000_000)] {
+            let mut table = cached_owner(gone);
+            let mut reads = 0;
+            let mut owner_queries = 0;
+            let owner = window_owner(
+                &mut table,
+                70648,
+                at,
+                &mut |pid| {
+                    assert_eq!(pid, 70648);
+                    reads += 1;
+                    native_owner()
+                },
+                &mut || {
+                    owner_queries += 1;
+                    70648
+                },
+            )
+            .unwrap();
+            assert_eq!((reads, owner_queries), (1, 1));
+            assert_eq!(
+                (owner.start, owner.ppid, owner.image.as_str()),
+                (134_368_756_073_753_820, 128596, "native_test.exe")
+            );
+            assert_eq!(owner.cmdline.as_deref(), Some("native_test safe_control"));
+            assert_eq!(table.alive[&70648], owner);
+            assert!(table.dead.iter().any(|p| p.process.image == "chrome.exe"));
+            assert_eq!(
+                table.chain(&owner),
+                vec!["{\"pid\":128596,\"unknown\":true}"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_generation_change_is_seen_even_with_the_same_parent_and_image() {
+        let mut table = cached_owner(None);
+        let mut info = native_owner();
+        info.ppid = Some(32720);
+        info.path = Some("old/chrome.exe".into());
+        let owner = window_owner(
+            &mut table,
+            70648,
+            134_368_756_074_520_000,
+            &mut |_| info.clone(),
+            &mut || 70648,
+        )
+        .unwrap();
+        assert_eq!(owner.start, info.start);
+        assert_ne!(owner.start, table.dead[0].process.start);
+    }
+
+    #[test]
+    fn unbound_window_owners_do_not_fall_back_to_cached_metadata() {
+        let at = 134_368_756_074_520_000;
+        for (info, current_pid) in [
+            (Info::default(), 70648),
+            (
+                Info {
+                    start: 0,
+                    ..native_owner()
+                },
+                70648,
+            ),
+            (
+                Info {
+                    exit: None,
+                    ..native_owner()
+                },
+                70648,
+            ),
+            (
+                Info {
+                    exit: Some(at - 1),
+                    ..native_owner()
+                },
+                70648,
+            ),
+            (
+                Info {
+                    start: at + 1,
+                    ..native_owner()
+                },
+                70648,
+            ),
+            (native_owner(), 0),
+            (native_owner(), 99999),
+        ] {
+            let mut table = cached_owner(None);
+            let owner = window_owner(&mut table, 70648, at, &mut |_| info.clone(), &mut || {
+                current_pid
+            });
+            assert!(
+                owner.is_none(),
+                "unbound owner: {info:?}, PID {current_pid}"
+            );
+            assert_eq!(
+                table.alive[&70648].image, "chrome.exe",
+                "uncertainty did not rewrite cached history"
+            );
+        }
+    }
+
+    #[test]
+    fn current_owner_uses_one_real_process_read_without_a_window_or_child() {
+        let pid = std::process::id();
+        let mut table = cached_owner(None);
+        let mut stale = table.alive.remove(&70648).unwrap();
+        stale.pid = pid;
+        table.alive.insert(pid, stale);
+        let owner = window_owner(
+            &mut table,
+            pid,
+            now_ticks(),
+            &mut read_process,
+            &mut || pid,
+        )
+        .unwrap();
+        let actual = read_process(pid);
+        assert_eq!(owner.start, actual.start);
+        assert_eq!(owner.path, actual.path);
+        assert_eq!(owner.ppid, actual.ppid.unwrap());
+        assert_ne!(owner.image, "chrome.exe");
+        assert_eq!(actual.exit, Some(0));
     }
 }
