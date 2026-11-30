@@ -245,6 +245,64 @@ fn explicit_application(expr: &[(&str, usize, &str)]) -> bool {
     false
 }
 
+fn call_arguments<'a>(
+    tokens: &[(&'a str, usize, &'a str)],
+    opening: usize,
+) -> Vec<Vec<(&'a str, usize, &'a str)>> {
+    if tokens.get(opening).map(|tok| tok.0) != Some("(") {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    let mut depth = 0i32;
+    for &tok in &tokens[opening + 1..] {
+        let w = tok.0;
+        if depth == 0 && (w == "," || w == ")") {
+            parts.push(current);
+            if w == ")" {
+                return parts;
+            }
+            current = Vec::new();
+            continue;
+        }
+        if matches!(w, "(" | "[" | "{") {
+            depth += 1;
+        } else if matches!(w, ")" | "]" | "}") {
+            depth -= 1;
+        }
+        current.push(tok);
+    }
+    Vec::new()
+}
+
+fn skip_turbofish(words: &[&str], pos: usize) -> usize {
+    if words.get(pos).copied() != Some("::") || words.get(pos + 1).copied() != Some("<") {
+        return pos;
+    }
+    let mut depth = 0i32;
+    let mut j = pos + 1;
+    while j < words.len() {
+        match words[j] {
+            "<" => depth += 1,
+            ">" => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            ">>" => {
+                depth -= 2;
+                if depth <= 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    pos
+}
+
 pub fn rust_sites(text: &str) -> Result<Vec<Site>, String> {
     let (units, byte_offsets) = classify_rust_units(text);
     let raw_tokens = tokenize(&units).map_err(|e| e.to_string())?;
@@ -276,67 +334,12 @@ pub fn rust_sites(text: &str) -> Result<Vec<Site>, String> {
         }
     }
 
-    let arguments = |opening: usize| -> Vec<Vec<(&str, usize, &str)>> {
-        if words.get(opening).copied() != Some("(") {
-            return Vec::new();
-        }
-        let mut parts = Vec::new();
-        let mut current = Vec::new();
-        let mut depth = 0i32;
-        for &tok in &tokens[opening + 1..] {
-            let w = tok.0;
-            if depth == 0 && (w == "," || w == ")") {
-                parts.push(current);
-                if w == ")" {
-                    return parts;
-                }
-                current = Vec::new();
-                continue;
-            }
-            if matches!(w, "(" | "[" | "{") {
-                depth += 1;
-            } else if matches!(w, ")" | "]" | "}") {
-                depth -= 1;
-            }
-            current.push(tok);
-        }
-        Vec::new()
-    };
-
-    let skip_turbofish = |pos: usize| -> usize {
-        if words.get(pos).copied() != Some("::") || words.get(pos + 1).copied() != Some("<") {
-            return pos;
-        }
-        let mut depth = 0i32;
-        let mut j = pos + 1;
-        while j < words.len() {
-            match words[j] {
-                "<" => depth += 1,
-                ">" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return j + 1;
-                    }
-                }
-                ">>" => {
-                    depth -= 2;
-                    if depth <= 0 {
-                        return j + 1;
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        pos
-    };
-
     let mut out = Vec::new();
     for (i, &(word, byte_off, _)) in tokens.iter().enumerate() {
         let constructor = aliases.contains(word)
             && words.get(i + 1).copied() == Some("::")
             && words.get(i + 2).copied() == Some("new");
-        let after_single = skip_turbofish(i + 1);
+        let after_single = skip_turbofish(&words, i + 1);
         let launch = matches!(word, "spawn" | "spawn_with" | "status" | "output" | "exec")
             && i > 0
             && words[i - 1] == "."
@@ -352,11 +355,11 @@ pub fn rust_sites(text: &str) -> Result<Vec<Site>, String> {
         }
         let mut bare = false;
         let open_idx = if constructor {
-            skip_turbofish(i + 3)
+            skip_turbofish(&words, i + 3)
         } else {
             after_single
         };
-        let args = arguments(open_idx);
+        let args = call_arguments(&tokens, open_idx);
         let mut selected: Vec<&[(&str, usize, &str)]> = Vec::new();
         if constructor
             && let Some(first) = args.first()
