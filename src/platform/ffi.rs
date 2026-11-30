@@ -1,5 +1,4 @@
 //! The Win32 calls winwatch makes. Declared here, so the package has no downloaded crates.
-#![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use core::ffi::c_void;
 
