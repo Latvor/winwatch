@@ -308,6 +308,10 @@ pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
     let s = SHARED.get().expect("set");
     let started = ffi::now_ticks();
     poll(s, Some(&snapshot()), true);
+    watch_events(s, dir, started, poll_ms)
+}
+
+fn watch_events(s: &'static Shared, dir: PathBuf, started: u64, poll_ms: u64) -> i32 {
     // Ensure this thread owns a Win32 message queue before spawning the polling thread so
     // an unexpected polling exit can wake the message loop via PostThreadMessageW.
     let main_tid = unsafe { GetCurrentThreadId() };
