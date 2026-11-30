@@ -798,6 +798,184 @@ fn find_matching_paren(toks: &[PyTok], open_idx: usize) -> Option<usize> {
     None
 }
 
+fn record_module_imports(items: &[PyTok], bindings: &mut PyBindings) {
+    for part in split_top_level(items, ",") {
+        if part.is_empty() {
+            continue;
+        }
+        let as_pos = part.iter().position(|t| t.kind == "id" && t.text == "as");
+        let mod_toks = match as_pos {
+            Some(p) => &part[..p],
+            None => part,
+        };
+        let mod_name: String = mod_toks.iter().map(|t| t.text.as_str()).collect();
+        if mod_name.is_empty() {
+            continue;
+        }
+        if let Some(p) = as_pos {
+            if let Some(alias) = part.get(p + 1).filter(|t| t.kind == "id") {
+                bindings.mod_aliases.insert(alias.text.clone(), mod_name);
+            }
+        } else if let Some(first_seg) = mod_toks.first().filter(|t| t.kind == "id") {
+            bindings
+                .mod_aliases
+                .insert(first_seg.text.clone(), first_seg.text.clone());
+        }
+    }
+}
+
+fn record_symbol_imports(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BTreeSet<Site>) {
+    let Some(imp_pos) = stmt.iter().position(|t| t.kind == "id" && t.text == "import") else {
+        return;
+    };
+    let module: String = stmt[1..imp_pos].iter().map(|t| t.text.as_str()).collect();
+    let rest = unwrap_py_parens(&stmt[imp_pos + 1..]);
+    if rest.first().map(|t| t.text.as_str()) == Some("*") {
+        bindings.wildcard_import = true;
+        if matches!(
+            module.as_str(),
+            "subprocess" | "os" | "asyncio" | "asyncio.subprocess"
+        ) {
+            out.insert(Site {
+                line: stmt[0].line,
+                kind: "wildcard process API".into(),
+                problem: Some("import the process API explicitly".into()),
+                interpreter: false,
+            });
+        }
+        return;
+    }
+    for part in split_top_level(rest, ",") {
+        if part.is_empty() {
+            continue;
+        }
+        if part[0].kind != "id" {
+            continue;
+        }
+        let name = part[0].text.clone();
+        let alias = if part.len() >= 3 && part[1].kind == "id" && part[1].text == "as" && part[2].kind == "id" {
+            part[2].text.clone()
+        } else {
+            name.clone()
+        };
+        bindings
+            .sym_aliases
+            .entry(alias.clone())
+            .or_default()
+            .push((module.clone(), name.clone()));
+        if module == "subprocess"
+            && let Some(v) = py_flag_val(&name)
+        {
+            bindings
+                .flag_bindings
+                .entry(alias)
+                .and_modify(|slot| {
+                    if *slot != Some(v) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(v));
+        }
+    }
+}
+
+fn bind_py_assignment(stmt: &[PyTok], bindings: &mut PyBindings) {
+    let lhs = stmt[0].text.clone();
+    let rhs = unwrap_py_parens(&stmt[2..]);
+    // Check `lhs = partial(target, ...)`
+    if let Some(open_rel) = rhs.iter().position(|t| t.text == "(")
+        && find_matching_paren(rhs, open_rel) == Some(rhs.len() - 1)
+    {
+        let callee = &rhs[..open_rel];
+        if is_partial_callee(callee, bindings) {
+            let p_args = parse_py_call_args(&rhs[open_rel + 1..rhs.len() - 1]);
+            if let Some(first_pos) = p_args.pos.first() {
+                let bound = PyCallArgs {
+                    pos: p_args.pos[1..].to_vec(),
+                    kw: p_args.kw.clone(),
+                    has_kwargs_unpack: p_args.has_kwargs_unpack,
+                };
+                let mut targets: Vec<(String, String, PyCallArgs)> = Vec::new();
+                for (m, leaf) in resolve_direct_callable(first_pos, bindings) {
+                    targets.push((m, leaf, bound.clone()));
+                }
+                if first_pos.len() == 1
+                    && first_pos[0].kind == "id"
+                    && let Some(existing) = bindings.partials.get(&first_pos[0].text)
+                {
+                    for prev in existing {
+                        targets.push((
+                            prev.target_mod.clone(),
+                            prev.target_leaf.clone(),
+                            merge_py_call_args(&prev.bound, &bound),
+                        ));
+                    }
+                }
+                if !targets.is_empty() {
+                    let entry = bindings.partials.entry(lhs.clone()).or_default();
+                    for (m, leaf, merged_bound) in targets {
+                        entry.push(PartialBinding {
+                            target_mod: m,
+                            target_leaf: leaf,
+                            bound: merged_bound,
+                            line: stmt[0].line,
+                            called: false,
+                        });
+                    }
+                    bindings.flag_bindings.insert(lhs, None);
+                    return;
+                }
+            }
+        }
+    }
+    // Check direct callable alias: `lhs = subprocess.run` or `lhs = prev_partial`
+    let direct = resolve_direct_callable(rhs, bindings);
+    if !direct.is_empty() {
+        let entry = bindings.partials.entry(lhs.clone()).or_default();
+        for (m, leaf) in direct {
+            entry.push(PartialBinding {
+                target_mod: m,
+                target_leaf: leaf,
+                bound: PyCallArgs {
+                    pos: Vec::new(),
+                    kw: BTreeMap::new(),
+                    has_kwargs_unpack: false,
+                },
+                line: stmt[0].line,
+                called: false,
+            });
+        }
+        bindings.flag_bindings.insert(lhs, None);
+        return;
+    }
+    if rhs.len() == 1
+        && rhs[0].kind == "id"
+        && let Some(existing) = bindings.partials.get(&rhs[0].text).cloned()
+    {
+        let entry = bindings.partials.entry(lhs.clone()).or_default();
+        for prev in existing {
+            entry.push(PartialBinding {
+                line: stmt[0].line,
+                called: false,
+                ..prev
+            });
+        }
+        bindings.flag_bindings.insert(lhs, None);
+        return;
+    }
+    // Otherwise treat as constant binding or rebind invalidation.
+    let val = eval_creationflags(rhs, bindings);
+    bindings
+        .flag_bindings
+        .entry(lhs)
+        .and_modify(|slot| {
+            if *slot != val {
+                *slot = None;
+            }
+        })
+        .or_insert(val);
+}
+
 fn process_py_statement(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BTreeSet<Site>) {
     if stmt.is_empty() {
         return;
@@ -820,189 +998,21 @@ fn process_py_statement(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BTr
             _ => {}
         }
     }
-    // `import mod [as alias], ...`
     if stmt[0].kind == "id" && stmt[0].text == "import" {
-        for part in split_top_level(&stmt[1..], ",") {
-            if part.is_empty() {
-                continue;
-            }
-            let as_pos = part.iter().position(|t| t.kind == "id" && t.text == "as");
-            let mod_toks = match as_pos {
-                Some(p) => &part[..p],
-                None => part,
-            };
-            let mod_name: String = mod_toks.iter().map(|t| t.text.as_str()).collect();
-            if mod_name.is_empty() {
-                continue;
-            }
-            if let Some(p) = as_pos {
-                if let Some(alias) = part.get(p + 1).filter(|t| t.kind == "id") {
-                    bindings.mod_aliases.insert(alias.text.clone(), mod_name);
-                }
-            } else if let Some(first_seg) = mod_toks.first().filter(|t| t.kind == "id") {
-                bindings
-                    .mod_aliases
-                    .insert(first_seg.text.clone(), first_seg.text.clone());
-            }
-        }
+        record_module_imports(&stmt[1..], bindings);
         return;
     }
-    // `from <module> import ...`
     if stmt[0].kind == "id" && stmt[0].text == "from" {
-        let Some(imp_pos) = stmt.iter().position(|t| t.kind == "id" && t.text == "import") else {
-            return;
-        };
-        let module: String = stmt[1..imp_pos].iter().map(|t| t.text.as_str()).collect();
-        let rest = unwrap_py_parens(&stmt[imp_pos + 1..]);
-        if rest.first().map(|t| t.text.as_str()) == Some("*") {
-            bindings.wildcard_import = true;
-            if matches!(
-                module.as_str(),
-                "subprocess" | "os" | "asyncio" | "asyncio.subprocess"
-            ) {
-                out.insert(Site {
-                    line: stmt[0].line,
-                    kind: "wildcard process API".into(),
-                    problem: Some("import the process API explicitly".into()),
-                    interpreter: false,
-                });
-            }
-            return;
-        }
-        for part in split_top_level(rest, ",") {
-            if part.is_empty() {
-                continue;
-            }
-            if part[0].kind != "id" {
-                continue;
-            }
-            let name = part[0].text.clone();
-            let alias = if part.len() >= 3 && part[1].kind == "id" && part[1].text == "as" && part[2].kind == "id" {
-                part[2].text.clone()
-            } else {
-                name.clone()
-            };
-            bindings
-                .sym_aliases
-                .entry(alias.clone())
-                .or_default()
-                .push((module.clone(), name.clone()));
-            if module == "subprocess"
-                && let Some(v) = py_flag_val(&name)
-            {
-                bindings
-                    .flag_bindings
-                    .entry(alias)
-                    .and_modify(|slot| {
-                        if *slot != Some(v) {
-                            *slot = None;
-                        }
-                    })
-                    .or_insert(Some(v));
-            }
-        }
+        record_symbol_imports(stmt, bindings, out);
         return;
     }
-    // Simple assignment `<lhs> = <rhs>`
+    // Simple assignment.
     if stmt.len() >= 3
         && stmt[0].kind == "id"
         && stmt[1].text == "="
         && stmt[2].text != "="
     {
-        let lhs = stmt[0].text.clone();
-        let rhs = unwrap_py_parens(&stmt[2..]);
-        // Check `lhs = partial(target, ...)`
-        if let Some(open_rel) = rhs.iter().position(|t| t.text == "(")
-            && find_matching_paren(rhs, open_rel) == Some(rhs.len() - 1)
-        {
-            let callee = &rhs[..open_rel];
-            if is_partial_callee(callee, bindings) {
-                let p_args = parse_py_call_args(&rhs[open_rel + 1..rhs.len() - 1]);
-                if let Some(first_pos) = p_args.pos.first() {
-                    let bound = PyCallArgs {
-                        pos: p_args.pos[1..].to_vec(),
-                        kw: p_args.kw.clone(),
-                        has_kwargs_unpack: p_args.has_kwargs_unpack,
-                    };
-                    let mut targets: Vec<(String, String, PyCallArgs)> = Vec::new();
-                    for (m, leaf) in resolve_direct_callable(first_pos, bindings) {
-                        targets.push((m, leaf, bound.clone()));
-                    }
-                    if first_pos.len() == 1
-                        && first_pos[0].kind == "id"
-                        && let Some(existing) = bindings.partials.get(&first_pos[0].text)
-                    {
-                        for prev in existing {
-                            targets.push((
-                                prev.target_mod.clone(),
-                                prev.target_leaf.clone(),
-                                merge_py_call_args(&prev.bound, &bound),
-                            ));
-                        }
-                    }
-                    if !targets.is_empty() {
-                        let entry = bindings.partials.entry(lhs.clone()).or_default();
-                        for (m, leaf, merged_bound) in targets {
-                            entry.push(PartialBinding {
-                                target_mod: m,
-                                target_leaf: leaf,
-                                bound: merged_bound,
-                                line: stmt[0].line,
-                                called: false,
-                            });
-                        }
-                        bindings.flag_bindings.insert(lhs, None);
-                        return;
-                    }
-                }
-            }
-        }
-        // Check direct callable alias: `lhs = subprocess.run` or `lhs = prev_partial`
-        let direct = resolve_direct_callable(rhs, bindings);
-        if !direct.is_empty() {
-            let entry = bindings.partials.entry(lhs.clone()).or_default();
-            for (m, leaf) in direct {
-                entry.push(PartialBinding {
-                    target_mod: m,
-                    target_leaf: leaf,
-                    bound: PyCallArgs {
-                        pos: Vec::new(),
-                        kw: BTreeMap::new(),
-                        has_kwargs_unpack: false,
-                    },
-                    line: stmt[0].line,
-                    called: false,
-                });
-            }
-            bindings.flag_bindings.insert(lhs, None);
-            return;
-        }
-        if rhs.len() == 1
-            && rhs[0].kind == "id"
-            && let Some(existing) = bindings.partials.get(&rhs[0].text).cloned()
-        {
-            let entry = bindings.partials.entry(lhs.clone()).or_default();
-            for prev in existing {
-                entry.push(PartialBinding {
-                    line: stmt[0].line,
-                    called: false,
-                    ..prev
-                });
-            }
-            bindings.flag_bindings.insert(lhs, None);
-            return;
-        }
-        // Otherwise treat as constant binding or rebind invalidation.
-        let val = eval_creationflags(rhs, bindings);
-        bindings
-            .flag_bindings
-            .entry(lhs)
-            .and_modify(|slot| {
-                if *slot != val {
-                    *slot = None;
-                }
-            })
-            .or_insert(val);
+        bind_py_assignment(stmt, bindings);
     }
 }
 
