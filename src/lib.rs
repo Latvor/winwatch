@@ -12,6 +12,8 @@
 pub mod census;
 #[cfg(windows)]
 pub mod cli;
+#[cfg(windows)]
+mod diagnostics;
 pub mod platform;
 pub mod process_starts;
 pub mod record;

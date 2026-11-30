@@ -4,12 +4,13 @@ use crate::census::windows as census;
 use crate::watcher::daemon;
 use crate::watcher::state::POLL_MS;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] | status | processes --image NAME [--json]";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Run { poll_ms: u64, consoles: bool },
     Recent { minutes: u64, consoles: bool },
+    ProjectRecent { minutes: u64, consoles: bool },
     Status,
     Processes,
 }
@@ -30,10 +31,13 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
     };
     let mut number = None;
     let mut consoles = false;
+    let mut project = false;
     let mut tail = tail.iter();
     while let Some(arg) = tail.next() {
         if arg == "--consoles" && !consoles {
             consoles = true;
+        } else if arg == "--project" && verb == "recent" && !project {
+            project = true;
         } else if arg == numeric_flag && number.is_none() {
             let value = tail
                 .next()
@@ -52,6 +56,12 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
             poll_ms: number.unwrap_or(POLL_MS).clamp(20, 5000),
             consoles,
         }
+    } else if project {
+        let minutes = number.unwrap_or(60);
+        if minutes > crate::diagnostics::MAX_MINUTES {
+            return Err("projected recent interval exceeds 1440 minutes".into());
+        }
+        Action::ProjectRecent { minutes, consoles }
     } else {
         Action::Recent {
             minutes: number.unwrap_or(60),
@@ -72,6 +82,9 @@ pub fn run_main() -> i32 {
     match action {
         Action::Run { poll_ms, consoles } => daemon::run(poll_ms, consoles),
         Action::Recent { minutes, consoles } => daemon::recent(minutes, consoles),
+        Action::ProjectRecent { minutes, consoles } => {
+            crate::diagnostics::recent(&daemon::home(), minutes, consoles)
+        }
         Action::Status => daemon::status(),
         Action::Processes => census::run(&args[1..]),
     }

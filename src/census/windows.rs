@@ -11,18 +11,21 @@ const SELECTED_MAX: usize = 4096;
 struct Options {
     image: String,
     json: bool,
+    project: bool,
 }
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut image = None;
         let mut json = false;
+        let mut project = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--image" if image.is_none() => image = args.next().cloned(),
-                "--json" if !json => json = true,
-                _ => return Err("expected --image NAME [--json]".into()),
+                "--json" if !json && !project => json = true,
+                "--project" if !json && !project => project = true,
+                _ => return Err("expected --image NAME [--json | --project]".into()),
             }
         }
         let image = image
@@ -36,7 +39,7 @@ impl Options {
                     && s != ".."
             })
             .ok_or("--image requires one exact image basename")?;
-        Ok(Self { image, json })
+        Ok(Self { image, json, project })
     }
 }
 
@@ -185,6 +188,22 @@ struct Reading {
 }
 
 impl Reading {
+    fn project(&self) -> String {
+        use crate::diagnostics::{Projection, Sample};
+        let mut projection = Projection::new();
+        for pid in &self.selection.ids {
+            let row = &self.rows[pid];
+            let birth = row.observed().then_some(row.info.start);
+            projection.add(Sample::new("process", iso(row.sampled_at), *pid, birth));
+        }
+        let coverage = if self.rows.values().all(Row::observed) {
+            "sampled"
+        } else {
+            "unknown"
+        };
+        projection.render("census", &iso(self.started_at), &iso(self.finished_at), coverage)
+    }
+
     fn collect(image: &str) -> Result<Self, String> {
         let clock = Instant::now();
         Self::collect_with(image, snapshot_checked, read_census_process, || {
@@ -314,7 +333,9 @@ pub fn run(args: &[String]) -> i32 {
         Ok(reading) => {
             println!(
                 "{}",
-                if options.json {
+                if options.project {
+                    reading.project()
+                } else if options.json {
                     reading.json(&options.image)
                 } else {
                     reading.text(&options.image)

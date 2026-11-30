@@ -131,10 +131,15 @@ fn recent_with(
     at: u64,
     minutes: u64,
     consoles: bool,
-    row_staged: impl FnMut(),
+    mut row_staged: impl FnMut(),
     mut emit: impl FnMut(&str),
 ) -> std::io::Result<(usize, String)> {
-    let (rows, since) = collect_recent(dir, at, minutes, consoles, row_staged)?;
+    let mut rows = String::new();
+    let since = collect_recent(dir, at, minutes, consoles, None, |line| {
+        rows.push_str(line);
+        rows.push('\n');
+        row_staged();
+    })?;
     let mut n = 0;
     for row in rows.lines() {
         emit(row);
@@ -143,17 +148,17 @@ fn recent_with(
     Ok((n, since))
 }
 
-fn collect_recent(
+pub(crate) fn collect_recent(
     dir: &Path,
     at: u64,
     minutes: u64,
     consoles: bool,
-    mut row_staged: impl FnMut(),
-) -> std::io::Result<(String, String)> {
+    mut byte_budget: Option<u64>,
+    mut stage: impl FnMut(&str),
+) -> std::io::Result<String> {
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
     let since = iso(at.saturating_sub(span));
     let until = iso(at);
-    let mut rows = String::new();
     let mut files: Vec<String> = (1..=WINDOW_GENERATIONS)
         .rev()
         .map(|k| format!("windows.jsonl.{k}"))
@@ -181,8 +186,16 @@ fn collect_recent(
     for (path, entry) in &mut retained {
         let Some((file, _)) = entry else { continue };
         let mut body = String::new();
-        file.read_to_string(&mut body)
-            .map_err(|error| record_read_error(path, error))?;
+        if let Some(remaining) = &mut byte_budget {
+            file.take(remaining.saturating_add(1))
+                .read_to_string(&mut body)
+                .map_err(|error| record_read_error(path, error))?;
+            *remaining = remaining.checked_sub(body.len() as u64)
+                .ok_or_else(|| std::io::Error::other("retained read exceeds its byte budget"))?;
+        } else {
+            file.read_to_string(&mut body)
+                .map_err(|error| record_read_error(path, error))?;
+        }
         // The append writer terminates each record with a newline. A reader can catch an unfinished write.
         if !body.is_empty() && !body.ends_with('\n') {
             return Err(std::io::Error::new(
@@ -198,9 +211,7 @@ fn collect_recent(
                 .as_deref()
                 .is_some_and(|a| a >= since.as_str() && a <= until.as_str())
             {
-                rows.push_str(line);
-                rows.push('\n');
-                row_staged();
+                stage(line);
             }
         }
     }
@@ -216,7 +227,7 @@ fn collect_recent(
             ));
         }
     }
-    Ok((rows, since))
+    Ok(since)
 }
 
 #[cfg(test)]

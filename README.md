@@ -24,6 +24,15 @@ printing records. Rotation, replacement, or a stream appearing or disappearing d
 with empty stdout and a retry message. The identity check covers the retained file set. Concurrent appends can
 still affect which complete rows the read observes.
 
+Add `--project` to `recent` or `processes` for a `winwatch.diagnostics/1`
+JSON result. It returns UTC bounds, coverage, omission counts, and up to 512
+rows containing only a fixed event kind, sample time, PID and creation FILETIME.
+Use the PID and birth together as the process identity. An unreadable birth is
+null. Retained logs report unknown interval coverage, including when zero rows
+are retained. Census coverage describes the sampled snapshot and becomes
+unknown when a process identity could not be observed. The recent projection
+accepts at most 1440 minutes and reads at most 96 MiB of retained files.
+
 ### Reading a process census
 
 The Windows `--image` limit is 260 UTF-16 code units, rather than UTF-8 bytes. Non-ASCII basenames within that limit are accepted; ASCII case-insensitive exact matching and the existing character/path restrictions still apply.
