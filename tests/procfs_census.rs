@@ -449,6 +449,83 @@ fn smaps_rollup_detail_and_selection_only_and_invalid_handling() {
 }
 
 #[test]
+fn resident_detail_recheck_preserves_the_initial_process_tree() {
+    let dir = TempDir::new("detail-generation");
+    for pid in [30, 20, 10] {
+        fs::create_dir(dir.path().join(pid.to_string())).unwrap();
+    }
+    let root = stat_line(10, 1, 100, "codex", 'S');
+    let worker = stat_line(20, 10, 200, "worker", 'S');
+    let reused = stat_line(10, 1, 900, "codex", 'S');
+    let mut reader = MockReader {
+        reads: VecDeque::from([
+            Ok("00000000-0000-4000-8000-000000000001".into()),
+            Ok(root.clone()),
+            Ok("Pid: 10\nVmRSS: 12 kB\n".into()),
+            Ok(root),
+            Ok(worker.clone()),
+            Ok("Pid: 20\nVmRSS: 0 kB\n".into()),
+            Ok(worker.clone()),
+            Err(ReadError::Io("permission denied".into())),
+            Ok(reused.clone()),
+            Ok("Pid: 10\nVmRSS: 99 kB\n".into()),
+            Ok(ROLLUP.into()),
+            Ok(reused),
+            Ok(worker),
+            Ok("Pid: 20\nVmRSS: 99 kB\n".into()),
+            Ok(ROLLUP.into()),
+            Ok(stat_line(20, 10, 200, "worker", 'Z')),
+        ]),
+        execs: VecDeque::from([
+            None,
+            None,
+            None,
+            None,
+            Some("/authored/codex (deleted)".into()),
+            None,
+            None,
+            None,
+            None,
+        ]),
+    };
+    let report = collect_with(
+        &mut reader,
+        dir.path(),
+        "codex",
+        "configured-root",
+        true,
+        MAX_ROWS,
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
+
+    assert_eq!(report.enumerated, 3);
+    assert_eq!(report.selected_roots, 2);
+    assert_eq!(report.identity_unavailable, 1);
+    assert_eq!(report.rss_unavailable, 1);
+    let [root, worker, inaccessible] = report.processes.as_slice() else {
+        panic!("expected the two image matches and their eligible descendant");
+    };
+    for (item, pid, start, rss, detail_state) in [
+        (root, 10, Some("100"), Some(12 * 1024), "changed"),
+        (worker, 20, Some("200"), Some(0), "exited"),
+        (inaccessible, 30, None, None, "unavailable"),
+    ] {
+        assert_eq!(item.row.pid, pid);
+        assert_eq!(item.row.start_ticks.as_deref(), start);
+        assert_eq!(item.row.rss_bytes, rss);
+        let detail = item.row.resident_detail.as_ref().unwrap();
+        assert_eq!(detail.state, detail_state);
+        assert_eq!(detail.pss_bytes, None);
+    }
+    assert_eq!(worker.row.parent_pid, Some(10));
+    assert_eq!(worker.parent_link, "birth-compatible");
+    assert_eq!(inaccessible.parent_link, "unknown");
+    assert_eq!(inaccessible.row.image_source, "exe-link-deleted");
+    assert!(reader.reads.is_empty());
+}
+
+#[test]
 fn rollup_bad_units_duplicates_overflow_and_changed_generation() {
     let bad = ROLLUP
         .replace("Pss: 16 kB", "Pss: 16 MB")
