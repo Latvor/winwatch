@@ -5,7 +5,7 @@ use crate::sweep;
 use crate::watcher::daemon;
 use crate::watcher::state::POLL_MS;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {

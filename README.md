@@ -47,7 +47,15 @@ or with `CREATE_NO_WINDOW` from a detached Windows caller.
   holds the process handle. A single call handles up to 256 roots. Repeat an ID for multiple root generations.
   Each known console host generation counts once toward its nearest registered client or ancestor. The result
   groups hosts by agent and immediate client generation, including agents with zero matches, and reports
-  unattributed hosts and rows with unknown host identity. Windowless launches can still produce console hosts.
+  unattributed hosts and rows with unknown host identity. Each matched process includes `wrapper_chain` (root-to-client
+  generations with bounded image basenames), `wrapper_depth` (number of parent links), and an agent-level
+  `max_wrapper_depth` (null when there are no matches). An observed host under a background root raises
+  `possible_missing_create_no_window` and `launch_site_review_required`; the actual creation flags remain `unknown`.
+  Console allocations alone cannot establish that the creation flag was missing. Confirm it against the launch site.
+- `winwatch window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]` uses the same chain and depth
+  fields for visible window owners, with `visible_windows` counting observations rather than unique owners. It does not
+  require console collection; unknown-generation owners and known but unattributed observations are counted separately.
+  Neither attribution command returns command lines, full image paths, or window titles.
 
 Run the checks after the workload and after allowing the recorder to drain callbacks and poll. Each check reads
 only its own stream from the checkpoint through the sampled end of the file. An unavailable or stale recorder,

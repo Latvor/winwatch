@@ -389,3 +389,197 @@ fn bad_controls_and_uncollected_consoles_are_reported() {
     assert_code(&uncollected, 1);
     assert!(uncollected.stdout.is_empty());
 }
+
+fn named_process(pid: u32, ppid: u32, start: u64, image: &str) -> String {
+    format!(
+        r#"{{"pid":{pid},"ppid":{ppid},"start":"{start}","image":{},"path":"private test payload","cmdline":"private test payload"}}"#,
+        js(image)
+    )
+}
+
+fn owner_window(owner: &str, chain: &str) -> String {
+    format!(
+        "{{\"kind\":\"window\",\"at\":{},\"owner\":{owner},\"chain\":[{chain}],\"title\":\"private test payload\"}}\n",
+        js(&iso(OBSERVED))
+    )
+}
+
+#[test]
+fn fifty_wrapper_trees_share_generation_checked_console_and_window_metrics() {
+    let fixture = Fixture::new(true);
+    let token = fixture.start();
+    let images = [
+        "eval-launcher.exe",
+        "python.exe",
+        "uv.exe",
+        "node.exe",
+        "codex.exe",
+    ];
+    let mut controls = vec!["--since".into(), token];
+    let mut consoles = String::new();
+    let mut windows = String::new();
+    for i in 0..50 {
+        let first = 1000 + 10 * i;
+        controls.extend(["--agent".into(), format!("agent-{i:02}={first}:{ROOT}")]);
+        if i == 49 {
+            continue;
+        }
+        let mut steps = Vec::new();
+        for (j, image) in images.iter().enumerate() {
+            let pid = first + j as u32;
+            steps.push(named_process(
+                pid,
+                if j == 0 { 0 } else { pid - 1 },
+                ROOT + j as u64,
+                image,
+            ));
+        }
+        let leaf = &steps[4];
+        let chain = steps[..4]
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let host = named_process(first + 5, first + 4, HOST, "conhost.exe");
+        let console_row = spawn(&host, leaf, &chain);
+        consoles.push_str(&console_row);
+        windows.push_str(&owner_window(leaf, &chain));
+        if i == 0 {
+            consoles.push_str(&console_row); // Same host generation, only one count.
+            windows.push_str(&owner_window(leaf, &chain)); // Repeated observation, counted again.
+        }
+    }
+    // A recycled parent generation cannot manufacture a shorter or longer path.
+    let leaf = named_process(7001, 1000, CLIENT, "python.exe");
+    let reused = named_process(1000, 0, ROOT + 1, "eval-launcher.exe");
+    consoles.push_str(&spawn(&process(7002, 7001, HOST), &leaf, &reused));
+    windows.push_str(&owner_window(&leaf, &reused));
+    windows.push_str(&window()); // Unknown owner identity.
+    fixture.append("consoles.jsonl", &consoles);
+    fixture.append("windows.jsonl", &windows);
+
+    for (verb, key) in [
+        ("console-attribution", "console_hosts"),
+        ("window-attribution", "visible_windows"),
+    ] {
+        let mut args = vec![verb];
+        args.extend(controls.iter().map(String::as_str));
+        let report = document(fixture.run(&args), 0);
+        assert_eq!(label(&report, "coverage"), "unknown");
+        let agents = report.get("agents").unwrap().as_array().unwrap();
+        assert_eq!(agents.len(), 50);
+        for (i, agent) in agents.iter().enumerate() {
+            assert_eq!(label(agent, "agent"), format!("agent-{i:02}"));
+            let processes = agent.get("processes").unwrap().as_array().unwrap();
+            if i == 49 {
+                assert_eq!(number(agent, key), 0);
+                assert_eq!(agent.get("max_wrapper_depth"), Some(&Json::Null));
+                assert!(processes.is_empty());
+                continue;
+            }
+            assert_eq!(
+                number(agent, key),
+                if i == 0 && verb == "window-attribution" {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(number(agent, "max_wrapper_depth"), 4);
+            assert_eq!(processes.len(), 1);
+            let process = &processes[0];
+            assert_eq!(number(process, "wrapper_depth"), 4);
+            let chain = process.get("wrapper_chain").unwrap().as_array().unwrap();
+            assert_eq!(chain.len(), 5);
+            for (j, step) in chain.iter().enumerate() {
+                assert_eq!(label(step, "image"), images[j]);
+                assert_eq!(number(step, "pid"), (1000 + 10 * i + j) as u64);
+                assert_eq!(label(step, "start"), (ROOT + j as u64).to_string());
+            }
+            if verb == "console-attribution" {
+                assert_eq!(label(process, "creation_flags"), "unknown");
+                assert_eq!(
+                    process.get("possible_missing_create_no_window"),
+                    Some(&Json::Bool(true))
+                );
+                assert_eq!(
+                    process.get("launch_site_review_required"),
+                    Some(&Json::Bool(true))
+                );
+            } else {
+                assert!(process.get("possible_missing_create_no_window").is_none());
+            }
+        }
+        if verb == "console-attribution" {
+            assert_eq!(number(&report, "known_console_hosts"), 50);
+            assert_eq!(number(&report, "unattributed_console_hosts"), 1);
+        } else {
+            assert_eq!(number(&report, "visible_windows"), 52);
+            assert_eq!(number(&report, "unattributed_windows"), 1);
+            assert_eq!(number(&report, "unknown_owner_rows"), 1);
+        }
+    }
+}
+
+#[test]
+fn window_attribution_uses_the_nearest_root_without_reading_console_records() {
+    let fixture = Fixture::new(false);
+    let token = fixture.start();
+    let root = named_process(10, 0, ROOT, "eval-launcher.exe");
+    let owner = named_process(20, 10, CLIENT, "python.exe");
+    fixture.append("windows.jsonl", &owner_window(&owner, &root));
+    fixture.append("consoles.jsonl", "unrelated malformed record");
+    let report = document(
+        fixture.run(&[
+            "window-attribution",
+            "--since",
+            &token,
+            "--agent",
+            &format!("inner=20:{CLIENT}"),
+            "--agent",
+            &format!("outer=10:{ROOT}"),
+        ]),
+        0,
+    );
+    let groups = report.get("agents").unwrap().as_array().unwrap();
+    assert_eq!(number(&groups[0], "visible_windows"), 1);
+    assert_eq!(number(&groups[0], "max_wrapper_depth"), 0);
+    assert_eq!(number(&groups[1], "visible_windows"), 0);
+}
+
+#[test]
+fn inconsistent_parent_links_and_repeated_pids_are_not_attributed() {
+    let fixture = Fixture::new(true);
+    let token = fixture.start();
+    let root = named_process(10, 0, ROOT, "eval-launcher.exe");
+    let leaf = named_process(20, 30, CLIENT, "codex.exe");
+    let middle = named_process(30, 20, ROOT, "node.exe");
+    let repeated = named_process(20, 10, ROOT, "uv.exe");
+    let chain = format!("{middle},{repeated},{root}");
+    fixture.append(
+        "consoles.jsonl",
+        &spawn(&process(40, 20, HOST), &leaf, &chain),
+    );
+    fixture.append("windows.jsonl", &owner_window(&leaf, &chain));
+    let registration = format!("root=10:{ROOT}");
+    for (verb, count) in [
+        ("console-attribution", "unattributed_console_hosts"),
+        ("window-attribution", "unattributed_windows"),
+    ] {
+        let report = document(
+            fixture.run(&[verb, "--since", &token, "--agent", &registration]),
+            0,
+        );
+        assert_eq!(number(&report, count), 1);
+        let groups = report.get("agents").unwrap().as_array().unwrap();
+        assert!(
+            groups[0]
+                .get("processes")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

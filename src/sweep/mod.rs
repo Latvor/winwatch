@@ -7,7 +7,7 @@ use crate::platform::ffi::{self, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}
 use crate::process_starts::{Json, parse_json_with_max_depth};
 use crate::record::{TICKS_PER_SEC, iso, js};
 use crate::watcher::{log, procs};
-use attribution::{Agents, ConsoleCounts, Process};
+use attribution::{Agents, ConsoleCounts, Process, WindowCounts};
 use retained::{FileId, Mark, Stream, event_at, invalid, timestamp};
 use std::fs::File;
 use std::io::{self, Read};
@@ -27,7 +27,8 @@ pub struct Action(Mode);
 enum Mode {
     Start,
     AssertZero(Checkpoint),
-    Attribute(Checkpoint, Agents),
+    ConsoleAttribute(Checkpoint, Agents),
+    WindowAttribute(Checkpoint, Agents),
 }
 
 impl Action {
@@ -35,8 +36,9 @@ impl Action {
         match verb {
             "sweep-start" if args.is_empty() => Some(Ok(Self(Mode::Start))),
             "sweep-start" => Some(Err("sweep-start takes no options".into())),
-            "assert-zero" => Some(parse_query(args, false).map(Self)),
-            "console-attribution" => Some(parse_query(args, true).map(Self)),
+            "assert-zero" => Some(parse_query(args, Query::AssertZero).map(Self)),
+            "console-attribution" => Some(parse_query(args, Query::Console).map(Self)),
+            "window-attribution" => Some(parse_query(args, Query::Window).map(Self)),
             _ => None,
         }
     }
@@ -45,14 +47,25 @@ impl Action {
         match self.0 {
             Mode::Start => print_result(start(dir).map(|token| (token, 0))),
             Mode::AssertZero(checkpoint) => print_result(assert_zero(dir, checkpoint)),
-            Mode::Attribute(checkpoint, agents) => {
+            Mode::ConsoleAttribute(checkpoint, agents) => {
                 print_result(attribute(dir, checkpoint, &agents).map(|result| (result, 0)))
+            }
+            Mode::WindowAttribute(checkpoint, agents) => {
+                print_result(attribute_windows(dir, checkpoint, &agents).map(|result| (result, 0)))
             }
         }
     }
 }
 
-fn parse_query(args: &[String], attribution: bool) -> Result<Mode, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Query {
+    AssertZero,
+    Console,
+    Window,
+}
+
+fn parse_query(args: &[String], query: Query) -> Result<Mode, String> {
+    let attribution = query != Query::AssertZero;
     let mut checkpoint = None;
     let mut agents = Agents::new();
     let mut args = args.iter();
@@ -100,7 +113,11 @@ fn parse_query(args: &[String], attribution: bool) -> Result<Mode, String> {
     if agents.is_empty() {
         return Err("at least one --agent is required".into());
     }
-    Ok(Mode::Attribute(checkpoint, agents))
+    Ok(match query {
+        Query::Console => Mode::ConsoleAttribute(checkpoint, agents),
+        Query::Window => Mode::WindowAttribute(checkpoint, agents),
+        Query::AssertZero => unreachable!("handled above"),
+    })
 }
 
 fn print_result(result: io::Result<(String, i32)>) -> i32 {
@@ -338,6 +355,19 @@ fn attribute(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io::Result<
         CONSOLES,
         mark,
         log::CONSOLE_ROLL_BYTES,
+        |row| counts.add(row),
+    )?;
+    counts.json(bytes)
+}
+
+fn attribute_windows(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io::Result<String> {
+    let mut counts = WindowCounts::new(agents);
+    let bytes = read(
+        dir,
+        checkpoint,
+        WINDOWS,
+        checkpoint.windows,
+        log::ROLL_BYTES,
         |row| counts.add(row),
     )?;
     Ok(counts.json(bytes))
