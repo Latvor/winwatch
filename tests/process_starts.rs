@@ -104,6 +104,24 @@ fn python_sites_check_flags_forbidden_bare_python_and_wildcards() {
 }
 
 #[test]
+fn python_sites_preserve_physical_lines_and_report_unterminated_strings() {
+    let continued = "import subprocess as sp\nsp.\\\nrun(\n    ['git'],\n    creationflags=sp.CREATE_NO_WINDOW,\n)\n";
+    for source in [continued.to_owned(), continued.replace('\n', "\r\n")] {
+        let sites = python_sites(&source).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].kind, "subprocess.run");
+        assert_eq!(sites[0].line, 3);
+        assert_eq!(sites[0].problem, None);
+    }
+
+    let malformed = "import subprocess\nsubprocess.run(['unterminated\n";
+    assert_eq!(
+        python_sites(malformed).unwrap_err(),
+        "unterminated Python string"
+    );
+}
+
+#[test]
 fn native_interpreter_and_language_classification() {
     assert!(native_interpreter("python -V"));
     assert!(native_interpreter("\"pythonw.exe\" -V"));

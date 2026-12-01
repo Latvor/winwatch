@@ -199,6 +199,13 @@ the standalone portable `winwatch-source-lexer` binary).
 See [the source-check guide](tools/PROCESS_STARTS.md)
 for local commands, evidence records and the limits of source inspection.
 
+Run `semantic-profiler check . --window 90 --require-profile --base semantic-baseline.json`
+from the repository root. The hotspot ceiling of 400 allows some history-driven variation
+after the Python tokenizer extraction while catching a return to the original 471.30 score.
+The 200-line function ceiling gives the 192-line tokenizer eight lines of headroom.
+The co-change ceiling of 28 allows four additional history-only pairs above the initial 24.
+Cycles, bypasses, shared write targets and blanket suppressions each have a zero ceiling.
+
 ## Source lineage
 
 The crate was extracted with Git subtree history from the private `nestharus/machine-tools` repository, where its
