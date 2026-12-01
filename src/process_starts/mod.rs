@@ -91,6 +91,39 @@ pub fn inspect_launch_sites(path: &str, text: &str) -> Result<Vec<Site>, LaunchS
     .map_err(LaunchSiteError::InvalidSource)
 }
 
+/// Contract version for the launch-site extractor with a typed malformed-Rust result.
+pub const LAUNCH_SITE_API_VERSION_V2: u32 = 2;
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchSiteErrorV2 {
+    UnsupportedLanguage,
+    InvalidPython(String),
+    MalformedRust(String),
+}
+
+impl std::fmt::Display for LaunchSiteErrorV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedLanguage => f.write_str("unsupported process-start source language"),
+            Self::InvalidPython(message) | Self::MalformedRust(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LaunchSiteErrorV2 {}
+
+/// Extracts the same launch-site fields as version 1 from complete source.
+/// Rust lexical errors and unbalanced delimiters return `MalformedRust` without partial sites.
+/// This check covers token structure. Rust grammar and semantics are outside its scope.
+pub fn inspect_launch_sites_v2(path: &str, text: &str) -> Result<Vec<Site>, LaunchSiteErrorV2> {
+    match source_language(path) {
+        Some("rust") => rust::checked_rust_sites(text).map_err(LaunchSiteErrorV2::MalformedRust),
+        Some("python") => python_sites(text).map_err(LaunchSiteErrorV2::InvalidPython),
+        _ => Err(LaunchSiteErrorV2::UnsupportedLanguage),
+    }
+}
+
 pub fn inspect_source(path: &str, text: &str) -> Result<Vec<Site>, String> {
     inspect_launch_sites(path, text).map_err(|error| match error {
         LaunchSiteError::UnsupportedLanguage => format!("{error}: {path}"),

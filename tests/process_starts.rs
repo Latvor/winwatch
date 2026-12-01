@@ -413,3 +413,54 @@ fn launch_site_adapter_preserves_fields_and_distinguishes_input_states() {
         Err(LaunchSiteError::InvalidSource(_))
     ));
 }
+
+#[test]
+fn checked_launch_site_adapter_rejects_incomplete_rust_without_partial_sites() {
+    use winwatch::process_starts::{
+        LAUNCH_SITE_API_VERSION_V2, LaunchSiteErrorV2, inspect_launch_sites, inspect_launch_sites_v2,
+    };
+
+    assert_eq!(LAUNCH_SITE_API_VERSION_V2, 2);
+    let pinned = r#"fn go() { std::process::Command::new("unterminated); }"#;
+    assert_eq!(inspect_launch_sites("worker.rs", pinned).unwrap().len(), 1);
+    for source in [
+        pinned,
+        r#"fn go() { std::process::Command::new("cmd").spawn(); let unfinished = ""#,
+        "fn go() {",
+        "fn go() { ([)] }",
+        r##"fn go() { let _ = r#"open;"##,
+        "fn go() { /* open",
+    ] {
+        assert!(matches!(
+            inspect_launch_sites_v2("worker.rs", source),
+            Err(LaunchSiteErrorV2::MalformedRust(_))
+        ));
+    }
+}
+
+#[test]
+fn checked_launch_site_adapter_preserves_complete_source_rows() {
+    use winwatch::process_starts::{LaunchSiteErrorV2, inspect_launch_sites, inspect_launch_sites_v2};
+
+    let rust = r##"fn go() {
+        /* [ /* ( */ ] */
+        let _ = ('}', r#"]"#, "(");
+        std::process::Command::new("python").spawn();
+    }"##;
+    let python = "import subprocess\nsubprocess.run(['python', '-V'])\n";
+    for (path, source) in [("worker.rs", rust), ("worker.py", python)] {
+        assert_eq!(
+            inspect_launch_sites_v2(path, source).unwrap(),
+            inspect_launch_sites(path, source).unwrap()
+        );
+    }
+    assert_eq!(inspect_launch_sites_v2("worker.rs", "fn go() {}"), Ok(vec![]));
+    assert_eq!(
+        inspect_launch_sites_v2("worker.ps1", ""),
+        Err(LaunchSiteErrorV2::UnsupportedLanguage)
+    );
+    assert!(matches!(
+        inspect_launch_sites_v2("worker.py", "x = 'unterminated"),
+        Err(LaunchSiteErrorV2::InvalidPython(_))
+    ));
+}

@@ -304,6 +304,37 @@ fn skip_turbofish(words: &[&str], pos: usize) -> usize {
 }
 
 pub fn rust_sites(text: &str) -> Result<Vec<Site>, String> {
+    scan_rust_sites(text, false)
+}
+
+pub(super) fn checked_rust_sites(text: &str) -> Result<Vec<Site>, String> {
+    scan_rust_sites(text, true)
+}
+
+fn validate_rust_tokens(words: &[&str]) -> Result<(), String> {
+    let mut closers = Vec::new();
+    for &word in words {
+        match word {
+            // The compatibility lexer emits an unclosed opening quote as punctuation.
+            r#"""# => return Err("unclosed Rust quoted string".into()),
+            "(" => closers.push(")"),
+            "[" => closers.push("]"),
+            "{" => closers.push("}"),
+            ")" | "]" | "}" => {
+                if closers.pop() != Some(word) {
+                    return Err(format!("unexpected Rust closing delimiter {word}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(closer) = closers.last() {
+        return Err(format!("missing Rust closing delimiter {closer}"));
+    }
+    Ok(())
+}
+
+fn scan_rust_sites(text: &str, check_structure: bool) -> Result<Vec<Site>, String> {
     let (units, byte_offsets) = classify_rust_units(text);
     let raw_tokens = tokenize(&units).map_err(|e| e.to_string())?;
     let tokens: Vec<(&str, usize, &str)> = raw_tokens
@@ -317,6 +348,9 @@ pub fn rust_sites(text: &str) -> Result<Vec<Site>, String> {
         })
         .collect();
     let words: Vec<&str> = tokens.iter().map(|t| t.0).collect();
+    if check_structure {
+        validate_rust_tokens(&words)?;
+    }
 
     let mut aliases: HashSet<&str> = HashSet::from(["Command"]);
     let mut ffi_aliases: HashMap<&str, &str> = HashMap::new();

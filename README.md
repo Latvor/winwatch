@@ -205,6 +205,29 @@ Python or Rust source. It returns launch-site rows with line, kind, diagnostic a
 interpreter flag. Unsupported language and scanner errors have distinct variants.
 The caller selects source and reviews and owns CI event ranges and exit policy.
 
+Use `winwatch::process_starts::inspect_launch_sites_v2`
+(`LAUNCH_SITE_API_VERSION_V2 = 2`) when a caller needs to distinguish incomplete
+Rust input from a successful scan. Match `LaunchSiteErrorV2::MalformedRust(_)` and
+treat the source as unscanned. An `Ok` with no rows means the scanner found no
+launch sites. Version 2 checks token structure, including unterminated strings
+and comments and unbalanced delimiters. It does not validate Rust grammar or
+semantics. Version 2 also reports `InvalidPython` and `UnsupportedLanguage`
+through distinct variants. Error message text is diagnostic.
+
+Existing version 1 callers can continue using their current entry point. An
+in-place change to version 1 would alter its results for some malformed input.
+The opt-in version 2 entry point keeps existing clients compatible and lets
+callers migrate their error handling when they adopt the new contract. The
+adoption comparison used the same four row fields across all five projects.
+
+| Receiver fixtures | Version 2 adoption guidance |
+| --- | --- |
+| Cognition Workflows | Map `MalformedRust` into the workflow's existing source-unavailable handling. |
+| Lineup | Map `MalformedRust` into the CI scanner's existing source-unavailable handling. |
+| Metrics | Preserve the caller's diagnostic policy when swapping scanners. The prior comparison found diagnostic wording differences on the Metrics Python fixture. |
+| Pushscreen | Map `MalformedRust` into the existing scanner failure path before applying review policy. |
+| Winwatch | Call version 2 where incomplete input must be distinguishable from an empty scan. The existing CI and compatibility entry points use version 1. |
+
 Run `semantic-profiler check . --window 90 --require-profile --base semantic-baseline.json`
 from the repository root. The hotspot ceiling of 400 allows some history-driven variation
 after the Python tokenizer extraction while catching a return to the original 471.30 score.
