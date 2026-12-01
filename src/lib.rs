@@ -18,6 +18,8 @@ pub mod platform;
 pub mod process_starts;
 pub mod record;
 #[cfg(windows)]
+pub mod sweep;
+#[cfg(windows)]
 pub mod watcher;
 
 pub use census::procfs as procfs_census;

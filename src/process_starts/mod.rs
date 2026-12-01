@@ -38,6 +38,8 @@ pub struct ReviewRecord {
 }
 
 pub use json::{Json, parse_json};
+#[cfg(windows)]
+pub(crate) use json::parse_json_with_max_depth;
 pub use python::python_sites;
 pub use reviews::{
     audit_background_starts, check_repo, event_selection, git, git_with_timeout, load_reviews,

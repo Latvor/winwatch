@@ -45,6 +45,19 @@ pub fn iso(ticks: u64) -> String {
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn timestamp_shape(value: &str) -> bool {
+    value.len() == 24
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            19 => byte == b'.',
+            23 => byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
 /// Days since 1970-01-01 as (year, month, day) in the proleptic Gregorian calendar.
 fn civil(days: u64) -> (i64, u32, u32) {
     let z = days as i64 + 719_468;

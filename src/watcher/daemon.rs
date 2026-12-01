@@ -470,8 +470,8 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
+            let path = std::env::var_os("WINWATCH_TEST_ROOT")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
                 .join(format!("daemon-{name}-{}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)

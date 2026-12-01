@@ -58,13 +58,14 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<Json, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
         self.skip_ws();
         let &b = self.bytes.get(self.pos).ok_or("unexpected end of JSON")?;
         match b {
             b'"' => self.parse_string().map(Json::String),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
+            b'[' if depth > 0 => self.parse_array(depth - 1),
+            b'{' if depth > 0 => self.parse_object(depth - 1),
+            b'[' | b'{' => Err("JSON exceeds the nesting budget".into()),
             b't' => self.expect(b"true").map(|_| Json::Bool(true)),
             b'f' => self.expect(b"false").map(|_| Json::Bool(false)),
             b'n' => self.expect(b"null").map(|_| Json::Null),
@@ -142,10 +143,18 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x20 {
                 return Err("unescaped control character in JSON string".into());
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "invalid UTF-8")?;
-                let ch = s.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let start = self.pos;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|&byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+                {
+                    self.pos += 1;
+                }
+                out.push_str(
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "invalid UTF-8")?,
+                );
             }
         }
         Err("unterminated JSON string".into())
@@ -171,7 +180,7 @@ impl<'a> JsonParser<'a> {
         Ok(Json::Number(val, raw))
     }
 
-    fn parse_array(&mut self) -> Result<Json, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<Json, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -180,7 +189,7 @@ impl<'a> JsonParser<'a> {
             return Ok(Json::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
@@ -193,7 +202,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Json, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<Json, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -212,7 +221,7 @@ impl<'a> JsonParser<'a> {
                 return Err("expected ':' in JSON object".into());
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             if map.contains_key(&key) {
                 return Err(format!("duplicate JSON key: {key:?}"));
             }
@@ -231,12 +240,16 @@ impl<'a> JsonParser<'a> {
 }
 
 pub fn parse_json(text: &str) -> Result<Json, String> {
+    parse_json_with_max_depth(text, usize::MAX)
+}
+
+pub(crate) fn parse_json_with_max_depth(text: &str, depth: usize) -> Result<Json, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
     };
-    let val = parser.parse_value()?;
+    let val = parser.parse_value(depth)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err("trailing characters in JSON".into());

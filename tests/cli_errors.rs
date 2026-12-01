@@ -9,8 +9,8 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let root = std::env::var_os("WINWATCH_TEST_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!(
                 "cli-errors-{}-{}",
                 std::process::id(),

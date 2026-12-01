@@ -33,6 +33,33 @@ are retained. Census coverage describes the sampled snapshot and becomes
 unknown when a process identity could not be observed. The recent projection
 accepts at most 1440 minutes and reads at most 96 MiB of retained files.
 
+### Checking a concurrency sweep
+
+Use `winwatch sweep-start` before dispatch to capture a checkpoint from a running Winwatch resident. Keep the token
+for the sweep and use the same `WINWATCH_HOME` for every command. Launch Winwatch commands from an existing console
+or with `CREATE_NO_WINDOW` from a detached Windows caller.
+
+- `winwatch assert-zero --since CHECKPOINT` checks for eligible visible windows appended after the checkpoint.
+  It exits 0 for zero retained observations and 3 when it finds any. The JSON result includes the count, bytes read,
+  and the first observation's time and PID. The check covers the recorder's desktop, including unrelated windows.
+- `winwatch console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]` requires a resident
+  started with `--consoles`. Supply each root's creation FILETIME with its PID, for example from a launcher that
+  holds the process handle. A single call handles up to 256 roots. Repeat an ID for multiple root generations.
+  Each known console host generation counts once toward its nearest registered client or ancestor. The result
+  groups hosts by agent and immediate client generation, including agents with zero matches, and reports
+  unattributed hosts and rows with unknown host identity. Windowless launches can still produce console hosts.
+
+Run the checks after the workload and after allowing the recorder to drain callbacks and poll. Each check reads
+only its own stream from the checkpoint through the sampled end of the file. An unavailable or stale recorder,
+changed recorder generation or error count, stream rotation, malformed records, or a read beyond the byte budget
+returns exit 1. A bad invocation returns exit 2. The byte budgets are 8 MiB for windows and 16 MiB for console
+hosts, with up to 1 MiB per appended record. Start a fresh sweep after an unavailable reading if the original
+window of observation cannot be recovered.
+
+These bounds apply to retained observations. Coverage is unknown because the resident can miss callbacks and
+short-lived processes, and its heartbeat reports collection errors periodically. Attribution uses birth-compatible
+recorded ancestry.
+
 ### Reading a process census
 
 The Windows `--image` limit is 260 UTF-16 code units, rather than UTF-8 bytes. Non-ASCII basenames within that limit are accepted; ASCII case-insensitive exact matching and the existing character/path restrictions still apply.

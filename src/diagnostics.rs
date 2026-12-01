@@ -1,7 +1,7 @@
 //! Selective, read-only diagnostics over the existing observation owners.
 
 use crate::process_starts::parse_json;
-use crate::record::{iso, js};
+use crate::record::{iso, js, timestamp_shape};
 use crate::watcher::log;
 use std::path::Path;
 
@@ -58,18 +58,6 @@ impl Sample {
             self.pid
         )
     }
-}
-
-fn timestamp_shape(value: &str) -> bool {
-    value.len() == 24
-        && value.bytes().enumerate().all(|(index, byte)| match index {
-            4 | 7 => byte == b'-',
-            10 => byte == b'T',
-            13 | 16 => byte == b':',
-            19 => byte == b'.',
-            23 => byte == b'Z',
-            _ => byte.is_ascii_digit(),
-        })
 }
 
 pub(crate) struct Projection {

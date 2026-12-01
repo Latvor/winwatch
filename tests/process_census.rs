@@ -1,7 +1,7 @@
 //! Finite process census encounters with an owned windowless child.
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -166,8 +166,8 @@ impl Drop for ImageFixture {
 
 fn check_owned_image(label: &str, image: &str, segments: usize) {
     use std::os::windows::ffi::OsStrExt;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+    let root = std::env::var_os("WINWATCH_TEST_ROOT")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("{label}-census-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let mut fixture = ImageFixture { root, child: None };

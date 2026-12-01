@@ -1,10 +1,11 @@
 //! CLI argument parsing and subcommand dispatch for the `winwatch` binary.
 
 use crate::census::windows as census;
+use crate::sweep;
 use crate::watcher::daemon;
 use crate::watcher::state::POLL_MS;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -13,10 +14,14 @@ pub enum Action {
     ProjectRecent { minutes: u64, consoles: bool },
     Status,
     Processes,
+    Sweep(sweep::Action),
 }
 
 pub fn parse_options(args: &[String]) -> Result<Action, String> {
     let (verb, tail) = args.split_first().ok_or(USAGE)?;
+    if let Some(action) = sweep::Action::parse(verb, tail) {
+        return action.map(Action::Sweep);
+    }
     if verb == "processes" {
         // This command's parser checks its own selector/options before collecting anything.
         return Ok(Action::Processes);
@@ -87,5 +92,6 @@ pub fn run_main() -> i32 {
         }
         Action::Status => daemon::status(),
         Action::Processes => census::run(&args[1..]),
+        Action::Sweep(action) => action.run(&daemon::home()),
     }
 }
