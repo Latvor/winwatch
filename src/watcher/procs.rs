@@ -6,6 +6,8 @@
 //! processes that could not be opened.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
 use crate::ffi::*;
@@ -352,41 +354,63 @@ pub fn snapshot_checked() -> Result<HashMap<u32, (u32, String)>, String> {
 
 fn snapshot_with_limit(limit: Option<usize>) -> Result<HashMap<u32, (u32, String)>, String> {
     let mut rows = HashMap::with_capacity(1024);
-    // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API requires.
+    let mut exceeded = false;
+    let result = visit_snapshot(|pid, parent, image| {
+        if limit.is_some_and(|limit| rows.len() >= limit) {
+            exceeded = true;
+            return ControlFlow::Break(());
+        }
+        rows.insert(pid, (parent, String::from_utf16_lossy(image)));
+        ControlFlow::Continue(())
+    });
+    if exceeded {
+        return Err("process snapshot exceeds the row limit".into());
+    }
+    if limit.is_some() {
+        result?;
+    }
+    Ok(rows)
+}
+
+/// Walk one Toolhelp snapshot, stopping before the next OS query on visitor break.
+pub(crate) fn visit_snapshot(
+    mut visit: impl FnMut(u32, u32, &[u16]) -> ControlFlow<()>,
+) -> Result<(), String> {
+    // SAFETY: a successful snapshot handle is owned until this function returns.
     unsafe {
-        let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
             return Err(format!("process snapshot failed: {}", GetLastError()));
         }
-        let mut e: ProcessEntry32W = std::mem::zeroed();
-        e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        let mut ok = Process32FirstW(h, &mut e);
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let h = snapshot.as_raw_handle();
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut ok = Process32FirstW(h, &mut entry);
         while ok != 0 {
-            if limit.is_some_and(|limit| rows.len() >= limit) {
-                CloseHandle(h);
-                return Err("process snapshot exceeds the row limit".into());
-            }
-            let n = e
+            let n = entry
                 .sz_exe_file
                 .iter()
                 .position(|&c| c == 0)
-                .unwrap_or(e.sz_exe_file.len());
-            rows.insert(
-                e.th32_process_id,
-                (
-                    e.th32_parent_process_id,
-                    String::from_utf16_lossy(&e.sz_exe_file[..n]),
-                ),
-            );
-            ok = Process32NextW(h, &mut e);
+                .unwrap_or(entry.sz_exe_file.len());
+            if visit(
+                entry.th32_process_id,
+                entry.th32_parent_process_id,
+                &entry.sz_exe_file[..n],
+            )
+            .is_break()
+            {
+                return Ok(());
+            }
+            ok = Process32NextW(h, &mut entry);
         }
         let error = GetLastError();
-        CloseHandle(h);
-        if limit.is_some() && error != ERROR_NO_MORE_FILES {
-            return Err(format!("process enumeration failed: {error}"));
+        if error == ERROR_NO_MORE_FILES {
+            Ok(())
+        } else {
+            Err(format!("process enumeration failed: {error}"))
         }
     }
-    Ok(rows)
 }
 
 /// A running process's creation time, parent, image path and command line, as far as limited access allows.
@@ -413,21 +437,8 @@ fn read_process_with(pid: u32, census: bool) -> Info {
         if h.is_null() {
             return Info::default();
         }
-        let (mut c, mut e, mut k, mut u) = Default::default();
-        let (start, mut exit) = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-            (c.ticks(), Some(e.ticks()))
-        } else {
-            (0, None)
-        };
-        let mut basic: ProcessBasicInformation = std::mem::zeroed();
-        let ppid = (NtQueryInformationProcess(
-            h,
-            PROCESS_BASIC_INFORMATION,
-            (&mut basic as *mut ProcessBasicInformation).cast(),
-            std::mem::size_of::<ProcessBasicInformation>() as u32,
-            std::ptr::null_mut(),
-        ) >= 0)
-            .then_some(basic.inherited_from_unique_process_id as u32);
+        let (start, mut exit) = process_times(h).map_or((0, None), |(birth, end)| (birth, Some(end)));
+        let ppid = process_parent(h);
         let path = image_path(&mut |buf| {
             let mut len = buf.len() as u32;
             if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
@@ -445,14 +456,12 @@ fn read_process_with(pid: u32, census: bool) -> Info {
             let mut counters: ProcessMemoryCountersEx = std::mem::zeroed();
             counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
             let sampled = K32GetProcessMemoryInfo(h, &mut counters, counters.cb) != 0;
-            let rechecked = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
-            let stable = census_identity(start, exit, rechecked.then_some((c.ticks(), e.ticks())));
+            let rechecked = process_times(h);
+            let stable = census_identity(start, exit, rechecked);
             exit = if stable {
                 Some(0)
-            } else if rechecked {
-                Some(e.ticks()).filter(|&x| x != 0)
             } else {
-                None
+                rechecked.map(|(_, end)| end).filter(|&end| end != 0)
             };
             (stable && sampled).then_some(Memory {
                 working_set: counters.working_set_size as u64,
@@ -471,6 +480,30 @@ fn read_process_with(pid: u32, census: bool) -> Info {
             memory,
         }
     }
+}
+
+/// Creation and exit FILETIMEs from the supplied live handle.
+pub(crate) unsafe fn process_times(h: Handle) -> Option<(u64, u64)> {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: the caller owns the handle and the four output buffers are writable.
+    (unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0)
+        .then(|| (c.ticks(), e.ticks()))
+}
+
+/// Inherited parent PID from the supplied live handle.
+pub(crate) unsafe fn process_parent(h: Handle) -> Option<u32> {
+    // SAFETY: this is a plain output structure sized for the requested information class.
+    let mut basic: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtQueryInformationProcess(
+            h,
+            PROCESS_BASIC_INFORMATION,
+            (&mut basic as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(basic.inherited_from_unique_process_id as u32)
 }
 
 /// Reads an image name from the same process handle as the other metadata.
@@ -524,7 +557,7 @@ unsafe fn parse_unicode_string_buffer(buf: &[u64], returned_bytes: usize) -> Opt
 }
 
 /// The command line of the process behind `h` (ProcessCommandLineInformation).
-unsafe fn command_line(h: Handle) -> Option<String> {
+pub(crate) unsafe fn command_line(h: Handle) -> Option<String> {
     let mut need = 0u32;
     // SAFETY: a zero-length query only reports the size needed.
     let st = unsafe {

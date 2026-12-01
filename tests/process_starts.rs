@@ -382,3 +382,34 @@ fn reviews_reject_duplicate_keys_missing_fields_non_json_and_escaping_paths() {
     }
     let _ = fs::remove_file(&outside);
 }
+
+#[test]
+fn launch_site_adapter_preserves_fields_and_distinguishes_input_states() {
+    use winwatch::process_starts::{
+        LAUNCH_SITE_API_VERSION, LaunchSiteError, inspect_launch_sites, inspect_source,
+    };
+
+    assert_eq!(LAUNCH_SITE_API_VERSION, 1);
+    for (path, source) in [
+        ("controller.PYW", "import subprocess\nsubprocess.run(['python', '-V'])\n"),
+        ("worker.rs", "fn go() { std::process::Command::new(\"cmd\").spawn(); }"),
+    ] {
+        let rows = inspect_launch_sites(path, source).unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(rows, inspect_source(path, source).unwrap());
+    }
+    assert!(inspect_launch_sites("empty.py", "").unwrap().is_empty());
+    assert_eq!(
+        inspect_launch_sites("worker.ps1", ""),
+        Err(LaunchSiteError::UnsupportedLanguage)
+    );
+    assert_eq!(
+        inspect_source("worker.ps1", ""),
+        Err("unsupported process-start source language: worker.ps1".into())
+    );
+    let invalid = "import subprocess\nsubprocess.run(['unterminated\n";
+    assert!(matches!(
+        inspect_launch_sites("worker.py", invalid),
+        Err(LaunchSiteError::InvalidSource(_))
+    ));
+}

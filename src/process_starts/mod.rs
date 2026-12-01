@@ -60,10 +60,40 @@ pub fn source_language(path: &str) -> Option<&'static str> {
     }
 }
 
-pub fn inspect_source(path: &str, text: &str) -> Result<Vec<Site>, String> {
+/// Contract version for the portable launch-site extractor.
+pub const LAUNCH_SITE_API_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchSiteError {
+    UnsupportedLanguage,
+    InvalidSource(String),
+}
+
+impl std::fmt::Display for LaunchSiteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedLanguage => f.write_str("unsupported process-start source language"),
+            Self::InvalidSource(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LaunchSiteError {}
+
+/// Extracts the scanner's launch sites from caller-supplied UTF-8 source.
+/// The path selects the language. The extractor performs no I/O and applies no review policy.
+pub fn inspect_launch_sites(path: &str, text: &str) -> Result<Vec<Site>, LaunchSiteError> {
     match source_language(path) {
         Some("rust") => rust_sites(text),
         Some("python") => python_sites(text),
-        _ => Err(format!("unsupported process-start source language: {path}")),
+        _ => return Err(LaunchSiteError::UnsupportedLanguage),
     }
+    .map_err(LaunchSiteError::InvalidSource)
+}
+
+pub fn inspect_source(path: &str, text: &str) -> Result<Vec<Site>, String> {
+    inspect_launch_sites(path, text).map_err(|error| match error {
+        LaunchSiteError::UnsupportedLanguage => format!("{error}: {path}"),
+        LaunchSiteError::InvalidSource(message) => message,
+    })
 }

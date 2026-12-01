@@ -199,12 +199,39 @@ the standalone portable `winwatch-source-lexer` binary).
 See [the source-check guide](tools/PROCESS_STARTS.md)
 for local commands, evidence records and the limits of source inspection.
 
+The portable library entry point is `winwatch::process_starts::inspect_launch_sites`
+(`LAUNCH_SITE_API_VERSION = 1`). Pass a path for language selection and UTF-8
+Python or Rust source. It returns launch-site rows with line, kind, diagnostic and
+interpreter flag. Unsupported language and scanner errors have distinct variants.
+The caller selects source and reviews and owns CI event ranges and exit policy.
+
 Run `semantic-profiler check . --window 90 --require-profile --base semantic-baseline.json`
 from the repository root. The hotspot ceiling of 400 allows some history-driven variation
 after the Python tokenizer extraction while catching a return to the original 471.30 score.
 The 200-line function ceiling gives the 192-line tokenizer eight lines of headroom.
 The co-change ceiling of 28 allows four additional history-only pairs above the initial 24.
 Cycles, bypasses, shared write targets and blanket suppressions each have a zero ceiling.
+
+## Passive process facts
+
+On Windows, `winwatch::census::passive` exposes a version 1 library contract.
+Create a `Query` with a monotonic deadline and a row budget of 1–4096.
+`observe` returns PID, identity and the inherited parent PID with its source.
+`Identity::Observed` identifies a generation by PID and creation FILETIME.
+Compare generation values only within the same host. A parent PID is a hint
+whose matching generation the caller must establish.
+
+The census keeps rows acquired before a deadline, row limit or enumeration
+failure and reports the stop reason. A completed enumeration can contain
+denied, exited or unavailable rows. The 60-second ceiling and caller deadline
+are checked between rows and at acquisition and callback boundaries. An in-flight call can overrun.
+
+`observe_with_commands` lets trusted in-process callers select PIDs for
+command acquisition. It lends each available command only to that row's
+callback. The returned census carries availability and Winwatch does not
+retain or serialize command text. The caller owns classification and the
+custody of any derived result. Both functions sample passively from Win32
+and require no resident watcher.
 
 ## Source lineage
 
