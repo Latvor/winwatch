@@ -8,6 +8,10 @@ use crate::watcher::state::{
     CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, ShowTime,
     TERMINAL_IMAGES, WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
 };
+use crate::zero_window::{
+    ALERT_GENERATIONS, ALERT_LOG, ALERT_ROLL_BYTES, AlertOptions, Detector, MembusSink,
+    alerts_for_line,
+};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,8 +26,39 @@ struct Shared {
     shown: Mutex<HashMap<usize, ShowTime>>,
     log: Mutex<Log>,
     log_consoles: bool,
+    alerting: Option<Alerting>,
     me: u32,
     me_start: u64,
+}
+
+/// `CREATE_NO_WINDOW` regression alerting for recorded console windows.
+struct Alerting {
+    detector: Detector,
+    membus: Option<MembusSink>,
+}
+
+impl Alerting {
+    fn start(options: AlertOptions) -> Self {
+        Self {
+            detector: options.detector,
+            membus: options.membus.map(MembusSink::start),
+        }
+    }
+
+    /// Appends one alert line per match to the local alert log, then offers each to Membus without waiting.
+    fn observe(&self, window_line: &str, log: &mut Log) {
+        for alert in alerts_for_line(&self.detector, window_line) {
+            log.write(
+                ALERT_LOG,
+                ALERT_ROLL_BYTES,
+                ALERT_GENERATIONS,
+                &alert.ndjson(),
+            );
+            if let Some(membus) = &self.membus {
+                membus.offer(&alert);
+            }
+        }
+    }
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -263,10 +298,14 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> boo
         omitted
     );
     let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
-    log.write_window(&line)
+    let written = log.write_window(&line);
+    if let Some(alerting) = s.alerting.as_ref().filter(|_| consoleish) {
+        alerting.observe(&line, &mut log);
+    }
+    written
 }
 
-pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
+pub fn run(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>) -> i32 {
     let dir = home();
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("winwatch: cannot make {}: {e}", dir.display());
@@ -286,6 +325,7 @@ pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
             return 1;
         }
     };
+    let alerting = alerts.map(Alerting::start);
     let shared = Shared {
         table: Mutex::new(Table::default()),
         consoles: Mutex::new(VecDeque::new()),
@@ -298,6 +338,7 @@ pub fn run(poll_ms: u64, log_consoles: bool) -> i32 {
             last_error: None,
         }),
         log_consoles,
+        alerting,
         // SAFETY: no arguments.
         me: unsafe { GetCurrentProcessId() },
         me_start: own_start_time(),
@@ -504,6 +545,7 @@ mod tests {
             shown: Mutex::new(HashMap::new()),
             log: Mutex::new(fixture.log()),
             log_consoles: false,
+            alerting: None,
             me: std::process::id(),
             me_start: own_start_time(),
         };
@@ -535,6 +577,7 @@ mod tests {
             shown: Mutex::new(HashMap::new()),
             log: Mutex::new(fixture.log()),
             log_consoles: false,
+            alerting: None,
             me: std::process::id(),
             me_start: start,
         };

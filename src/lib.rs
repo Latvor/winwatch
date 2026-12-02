@@ -7,6 +7,8 @@
 //! - `process_starts`: static Rust/Python process-start scanner, review registry, and Git inventory checker.
 //! - `lexer`: Rust source tokenizer (`source_lexer`) for process-start scanning.
 //! - `record`: shared JSON escaping, FILETIME-to-ISO formatting, and command-line credential redaction.
+//! - `zero_window`: deterministic `CREATE_NO_WINDOW` regression alerts for visible console windows with background
+//!   ancestry, written to a local NDJSON log and optionally forwarded to a loopback Membus v2 namespace.
 //! - `cli`: argument parsing and subcommand dispatch for the `winwatch` binary (Windows-only).
 
 pub mod census;
@@ -21,6 +23,7 @@ pub mod record;
 pub mod sweep;
 #[cfg(windows)]
 pub mod watcher;
+pub mod zero_window;
 
 pub use census::procfs as procfs_census;
 pub use lexer as source_lexer;

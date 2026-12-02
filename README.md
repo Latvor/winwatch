@@ -68,6 +68,45 @@ These bounds apply to retained observations. Coverage is unknown because the res
 short-lived processes, and its heartbeat reports collection errors periodically. Attribution uses birth-compatible
 recorded ancestry.
 
+### Alerting on `CREATE_NO_WINDOW` regressions
+
+`winwatch run --alerts` checks each recorded console window against background ancestry and appends one
+`winwatch.zero-window-alert/1` line per match to `alerts.jsonl` in the record folder (rolled at 4 MiB, two
+older files kept). The rules are deterministic and read only the recorded window row, so a row always yields
+the same alert line. They use no model, clock or network lookup.
+
+- A process matches when its image basename (without `.exe`, case-insensitive) is `eval-launcher`, `fleet`,
+  `lineup`, `membus` or `pythonw`; when any argument's basename is `quota.py`; when it is `pwsh`/`powershell`
+  with `-NonInteractive` (or a prefix from `-non`) or `-WindowStyle Hidden` (`-w`); or when it is the Task
+  Scheduler host (`taskeng`, or `svchost` with `-s Schedule`). `--alert-background NAME` (repeatable) adds an
+  executable basename, a `NAME*` prefix, or a script basename ending in `.py`, `.pyw`, `.ps1`, `.cmd`, `.bat`,
+  `.js` or `.mjs`.
+- A classic console window (`ConsoleWindowClass`) is checked through its owner (depth 0) and the owner's
+  recorded chain (depth 1 = parent). Every match is listed nearest first.
+- `--alert-terminal-candidates` also checks Windows Terminal windows. Each console client whose host was born
+  within 2 s before the window is a `terminal-handoff-candidate`, and `handoff_candidates` gives how many hosts
+  were born in that interval. Clients started correctly with `CREATE_NO_WINDOW` still get a console host, so
+  this evidence is ambiguous on busy machines and is off by default.
+- Each alert carries the observation time, window handle and class, `process_name`, the process and its
+  `parent_chain` (PID, creation FILETIME, image basename and command line), the console host for terminal
+  candidates, and the matches. Command lines are scrubbed: the recorder's credential rules apply, and
+  URL credentials, credential query parameters, `Bearer`/`Basic` values, PowerShell `-EncodedCommand` payloads
+  and further credential-named arguments become `[redacted]`. Each is cut to 1,024 characters. Full image
+  paths and window titles are omitted.
+- `--membus http://127.0.0.1:PORT --membus-namespace NS` also writes each alert to a loopback Membus v2
+  namespace (`PUT /v2/kv/NS/KEY`, with the key also sent as the idempotency key). A bounded queue and one
+  worker thread with short timeouts keep the recorder from waiting on the network. When the queue is full
+  or Membus is unavailable, the forwarded copy is dropped and the local alert log still has the alert. Remote, TLS and
+  credentialed URLs are refused because the sink sends no authorization.
+
+`winwatch alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates]` replays
+retained window records, such as `windows.jsonl`. It prints alert lines to stdout and exits 0 when there are
+none, 3 when there are alerts, 1 when the file cannot be read and 2 for bad options. Malformed lines are
+counted and skipped.
+
+An alert is evidence for launch-site review (`creation_flags: "unknown"`); it does not prove which flags
+were passed.
+
 ### Reading a process census
 
 The Windows `--image` limit is 260 UTF-16 code units, rather than UTF-8 bytes. Non-ASCII basenames within that limit are accepted; ASCII case-insensitive exact matching and the existing character/path restrictions still apply.
