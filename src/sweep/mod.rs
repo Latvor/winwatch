@@ -17,7 +17,6 @@ use std::path::Path;
 
 const WINDOWS: &str = "windows.jsonl";
 const CONSOLES: &str = "consoles.jsonl";
-const MAX_ROOTS: usize = 256;
 const HEARTBEAT_MAX_AGE: u64 = 75 * TICKS_PER_SEC;
 const HEARTBEAT_MAX_BYTES: u64 = 16 * 1024;
 
@@ -76,7 +75,7 @@ enum Query {
 fn parse_query(args: &[String], query: Query) -> Result<Mode, String> {
     let attribution = query != Query::AssertZero;
     let mut checkpoint = None;
-    let mut agents = Agents::new();
+    let mut agents = Agents::default();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -105,10 +104,7 @@ fn parse_query(args: &[String], query: Query) -> Result<Mode, String> {
                 {
                     return Err("invalid agent ID".into());
                 }
-                if agents.len() == MAX_ROOTS {
-                    return Err("too many agent roots (maximum 256)".into());
-                }
-                if agents.insert(process, name.into()).is_some() {
+                if !agents.insert(process, name.into()) {
                     return Err("repeated agent process generation".into());
                 }
             }

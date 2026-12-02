@@ -548,6 +548,146 @@ fn window_attribution_uses_the_nearest_root_without_reading_console_records() {
     assert_eq!(number(&groups[1], "visible_windows"), 0);
 }
 
+fn root_registrations() -> Vec<String> {
+    let mut roots = vec![format!("outer=10:{ROOT}")];
+    roots.extend((0..255).map(|i| format!("idle-{i:03}={}:{ROOT}", 1000 + i)));
+    roots
+}
+
+fn attribute(fixture: &Fixture, verb: &str, token: &str, roots: &[String]) -> Output {
+    let mut args = vec![verb, "--since", token];
+    for root in roots {
+        args.extend(["--agent", root.as_str()]);
+    }
+    fixture.run(&args)
+}
+
+#[test]
+fn paged_attribution_preserves_one_checkpoint_and_the_nearest_root() {
+    let fixture = Fixture::new(true);
+    let outer = process(10, 0, ROOT);
+    let inner = process(20, 10, CLIENT);
+    let shared_leaf = process(30, 20, HOST - 1);
+    let shared_chain = format!("{inner},{outer}");
+    let outer_leaf = process(40, 10, CLIENT);
+    let unrelated = process(80, 0, CLIENT);
+    let shared_console = spawn(&process(31, 30, HOST), &shared_leaf, &shared_chain);
+    let shared_window = owner_window(&shared_leaf, &shared_chain);
+
+    fixture.append("consoles.jsonl", &shared_console);
+    fixture.append("windows.jsonl", &shared_window);
+    let token = fixture.start();
+
+    let consoles = format!(
+        "{shared_console}{shared_console}{}{}{}",
+        spawn(&process(41, 40, HOST), &outer_leaf, &outer),
+        spawn(&process(81, 80, HOST), &unrelated, ""),
+        spawn(&process(82, 80, 0), &unrelated, ""),
+    );
+    let windows = format!(
+        "{shared_window}{shared_window}{}{}{}",
+        owner_window(&outer_leaf, &outer),
+        owner_window(&unrelated, ""),
+        window(),
+    );
+    fixture.append("consoles.jsonl", &consoles);
+    fixture.append("windows.jsonl", &windows);
+
+    let page = root_registrations();
+    let mut paged = page.clone();
+    paged.push(format!("inner=20:{CLIENT}"));
+    let mut reversed = paged.clone();
+    reversed.reverse();
+    let mut shared_label = page.clone();
+    shared_label.push(format!("outer=20:{CLIENT}"));
+
+    for (verb, key, bytes, known, unassigned, unknown, shared_count) in [
+        (
+            "console-attribution",
+            "console_hosts",
+            consoles.len(),
+            "known_console_hosts",
+            "unattributed_console_hosts",
+            "unknown_host_rows",
+            1,
+        ),
+        (
+            "window-attribution",
+            "visible_windows",
+            windows.len(),
+            "known_owner_rows",
+            "unattributed_windows",
+            "unknown_owner_rows",
+            2,
+        ),
+    ] {
+        let single = document(attribute(&fixture, verb, &token, &page), 0);
+        let report = document(attribute(&fixture, verb, &token, &paged), 0);
+        assert_eq!(
+            report,
+            document(attribute(&fixture, verb, &token, &reversed), 0)
+        );
+        let shared = document(attribute(&fixture, verb, &token, &shared_label), 0);
+        for result in [&single, &report, &shared] {
+            assert_eq!(number(result, "bytes_read"), bytes as u64);
+            assert_eq!(number(result, known), 2 + shared_count);
+            assert_eq!(number(result, unassigned), 1);
+            assert_eq!(number(result, unknown), 1);
+        }
+        if verb == "window-attribution" {
+            assert_eq!(number(&report, key), 5);
+        }
+
+        let single_agents = single.get("agents").unwrap().as_array().unwrap();
+        let agents = report.get("agents").unwrap().as_array().unwrap();
+        let shared_agents = shared.get("agents").unwrap().as_array().unwrap();
+        assert_eq!(single_agents.len(), 256);
+        assert_eq!(agents.len(), 257);
+        assert_eq!(shared_agents.len(), 256);
+        assert_eq!(&agents[..255], &single_agents[..255]);
+        assert_eq!(&agents[..255], &shared_agents[..255]);
+        assert!(agents[..255].iter().all(|agent| number(agent, key) == 0));
+        let inner_group = &agents[255];
+        let outer_group = &agents[256];
+        assert_eq!(label(inner_group, "agent"), "inner");
+        assert_eq!(label(outer_group, "agent"), "outer");
+        assert_eq!(number(inner_group, key), shared_count);
+        assert_eq!(number(outer_group, key), 1);
+        let inner_processes = inner_group.get("processes").unwrap().as_array().unwrap();
+        assert_eq!(inner_processes.len(), 1);
+        let chain = inner_processes[0]
+            .get("wrapper_chain")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(number(&chain[0], "pid"), 20);
+        assert_eq!(number(&chain[1], "pid"), 30);
+        assert_eq!(number(&single_agents[255], key), 1 + shared_count);
+        assert_eq!(number(&single_agents[255], "max_wrapper_depth"), 2);
+        assert_eq!(number(&shared_agents[255], key), 1 + shared_count);
+        assert_eq!(number(&shared_agents[255], "max_wrapper_depth"), 1);
+    }
+}
+
+#[test]
+fn a_duplicate_generation_after_the_first_root_page_is_refused() {
+    let fixture = Fixture::new(true);
+    let token = fixture.start();
+    let mut roots = root_registrations();
+    roots.push(format!("other-label=10:{ROOT}"));
+    for verb in ["console-attribution", "window-attribution"] {
+        let result = attribute(&fixture, verb, &token, &roots);
+        assert_code(&result, 2);
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains("repeated agent process generation"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn inconsistent_parent_links_and_repeated_pids_are_not_attributed() {
     let fixture = Fixture::new(true);

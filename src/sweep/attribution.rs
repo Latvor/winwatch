@@ -33,7 +33,48 @@ impl Process {
     }
 }
 
-pub(super) type Agents = HashMap<Process, String>;
+const ROOTS_PER_PAGE: usize = 256;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Agents {
+    pages: Vec<HashMap<Process, String>>,
+}
+
+impl Agents {
+    pub(super) fn insert(&mut self, process: Process, name: String) -> bool {
+        if self.get(&process).is_some() {
+            return false;
+        }
+        if self
+            .pages
+            .last()
+            .is_none_or(|page| page.len() == ROOTS_PER_PAGE)
+        {
+            self.pages.push(HashMap::new());
+        }
+        self.pages
+            .last_mut()
+            .expect("root page allocated")
+            .insert(process, name);
+        true
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    fn get(&self, process: &Process) -> Option<&str> {
+        self.pages
+            .iter()
+            .find_map(|page| page.get(process).map(String::as_str))
+    }
+
+    fn labels(&self) -> impl Iterator<Item = &str> {
+        self.pages
+            .iter()
+            .flat_map(|page| page.values().map(String::as_str))
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Step {
@@ -98,8 +139,8 @@ impl<'a> Groups<'a> {
     fn new(agents: &'a Agents) -> Self {
         Self {
             agents: agents
-                .values()
-                .map(|agent| (agent.as_str(), BTreeMap::new()))
+                .labels()
+                .map(|agent| (agent, BTreeMap::new()))
                 .collect(),
             unassigned: 0,
         }
@@ -285,8 +326,9 @@ fn resolve<'a>(
     }
     let mut path = vec![Step::new(leaf, leaf_row)];
     let (mut child, mut child_row) = (leaf, leaf_row);
+    // Visit ancestors in distance order and consider every root page at each step.
     for row in chain.iter().take(crate::watcher::procs::CHAIN_MAX) {
-        if agents.contains_key(&child) {
+        if agents.get(&child).is_some() {
             break;
         }
         let parent = parent_of(child, child_row, row)?;
