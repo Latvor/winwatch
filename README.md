@@ -14,6 +14,8 @@ Diagnostic observations of windows shown on the resident's desktop and console h
   basename (ASCII case insensitive) and its observed current descendants. It does not start the resident or read or
   write its record folder. For example, `winwatch processes --image codex.exe --json` reports individual process
   generations and memory measurements without querying command lines.
+- `winwatch orphan-scan` reports process chains that outlive the shell or wrapper that started them, and the
+  members holding a console window; see [Finding chains left behind by an exited launcher](#finding-chains-left-behind-by-an-exited-launcher).
 
 Recorder and read commands reject unknown, repeated, missing-value and malformed numeric options with exit 2
 before opening records or attempting resident admission. Only an absent option receives its default. Valid polling
@@ -106,6 +108,48 @@ counted and skipped.
 
 An alert is evidence for launch-site review (`creation_flags: "unknown"`); it does not prove which flags
 were passed.
+
+### Finding chains left behind by an exited launcher
+
+`winwatch orphan-scan` takes two process censuses `--settle-ms` apart (default 2000, 100–60000) and reports
+process chains that outlive the shell or wrapper that started them. It prints one
+`winwatch.orphan-chain-alert/1` line per chain and exits 0 when there are none, 3 when there are alerts, 1 when
+a census or input cannot be read or decided, and 2 for bad options. It starts no process and changes none.
+
+- A process is an orphan root when its inherited parent PID names no running process (`"state":"exited"`) or
+  names one born after it (`"state":"reused"`, with that process as `current`). It must be an orphan, with the
+  same PID and creation time, in every census; a parent's ordinary teardown between censuses is not reported.
+  Rows whose own or present parent's creation time cannot be read are counted as unverified, not judged.
+- The chain is the root and its birth-compatible descendants, breadth-first with children by birth. Up to 64
+  members are listed; `members_total` and `members_omitted` give the rest.
+- A chain is reported when the root is a launcher (`root-launcher:NAME`: after `sh -> timeout -> child` loses
+  `sh`, `timeout` is the root), when a recorded exited ancestor was one (`exited-launcher:NAME`, at depth 1 for
+  the parent), or when the root holds a console window (`root-console`). The launchers are `bash`, `busybox`,
+  `cmd`, `dash`, `env`, `nohup`, `powershell`, `pwsh`, `py`, `sh`, `timeout` and `zsh`; `--launcher NAME`
+  (repeatable, `.exe` optional, `NAME*` for a prefix) adds more. An orphan root that is none of these, such as
+  a desktop shell whose starter exited by design, is counted but not reported.
+- `--history FILE` (repeatable) names exited ancestors from recorded process rows: the owner, chain and console
+  entries of `windows.jsonl` and `consoles.jsonl`, or earlier snapshot files. Up to 16 MiB from the end of each
+  file is read. An ancestor is the generation at the parent PID that most recently started no later than its
+  child; `recorded_ancestors` lists those that are no longer running, nearest first.
+- Every chain member that owns a classic console window (`ConsoleWindowClass`, visible or hidden, matched by
+  PID and creation time) is listed in `console_leaks` with `"create_no_window":"absent"`, and `console_leak`
+  is true. A console created with `CREATE_NO_WINDOW` has no window, so such a window shows the console was
+  created without that flag, or allocated by the process itself. Pseudo console helper windows are not counted.
+  `console_hosts` counts the chain's console host processes; a host alone is not a leak, because a windowless
+  console still has one.
+- Alerts are ordered by root birth and carry the census times, the root, parent state, matches, members and
+  leaks. They carry no emission clock, no full image paths and no window titles, and command lines are
+  scrubbed as for zero-window alerts. The same censuses and history always give the same lines.
+- `--record FILE` writes the two censuses as `winwatch.process-snapshot/1` lines (process rows with the
+  recorder's redacted command lines, and console windows). `--input FILE` replays such a file instead of
+  taking censuses; it cannot be combined with `--settle-ms` or `--record`.
+- `--membus http://127.0.0.1:PORT --membus-namespace NS` also writes each alert to a loopback Membus v2
+  namespace under the key `winwatch-orphan-chain-PID-START`, through the same bounded sink as zero-window
+  alerts. The scan waits up to 5 s for delivery before exiting and reports delivered, failed and dropped counts.
+
+Like the zero-window alerts, an orphan-chain alert is evidence for launch-site and lifetime review
+(`creation_flags: "unknown"`); it does not prove how the chain was started or that it should be stopped.
 
 ### Reading a process census
 

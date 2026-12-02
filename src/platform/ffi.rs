@@ -5,6 +5,8 @@ use core::ffi::c_void;
 pub type Handle = *mut c_void;
 pub type Hwnd = *mut c_void;
 pub type EventProc = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32);
+/// An `EnumWindows` callback: return nonzero to continue.
+pub type WndEnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
 
 pub const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
 pub const TH32CS_SNAPPROCESS: u32 = 0x2;
@@ -216,4 +218,5 @@ unsafe extern "system" {
     pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
     pub fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    pub fn EnumWindows(proc: WndEnumProc, lparam: isize) -> i32;
 }

@@ -108,6 +108,7 @@ pub struct MembusCounts {
 pub struct MembusSink {
     queue: SyncSender<(String, String)>,
     counts: Arc<MembusCounts>,
+    worker: std::thread::JoinHandle<()>,
 }
 
 impl MembusSink {
@@ -116,13 +117,22 @@ impl MembusSink {
         let (queue, pending) = mpsc::sync_channel(QUEUE);
         let counts = Arc::new(MembusCounts::default());
         let worker_counts = Arc::clone(&counts);
-        std::thread::spawn(move || forward(&target, &pending, &worker_counts));
-        Self { queue, counts }
+        let worker = std::thread::spawn(move || forward(&target, &pending, &worker_counts));
+        Self {
+            queue,
+            counts,
+            worker,
+        }
     }
 
     /// Queues an alert without waiting. Returns false when the copy was dropped.
     pub fn offer(&self, alert: &Alert) -> bool {
-        match self.queue.try_send((alert.key(), alert.ndjson())) {
+        self.offer_record(alert.key(), alert.ndjson())
+    }
+
+    /// Queues any keyed record line without waiting. Returns false when the copy was dropped.
+    pub fn offer_record(&self, key: String, value: String) -> bool {
+        match self.queue.try_send((key, value)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.counts.dropped.fetch_add(1, Ordering::Relaxed);
@@ -133,6 +143,27 @@ impl MembusSink {
 
     pub fn counts(&self) -> &MembusCounts {
         &self.counts
+    }
+
+    /// Stops accepting records and waits up to `wait` for queued ones to be sent, for one-shot
+    /// commands. Returns whether the queue drained; records still queued after `wait` are abandoned
+    /// with the worker thread, which ends with the process.
+    pub fn finish(self, wait: Duration) -> (bool, Arc<MembusCounts>) {
+        let Self {
+            queue,
+            counts,
+            worker,
+        } = self;
+        drop(queue);
+        let deadline = std::time::Instant::now() + wait;
+        while !worker.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let drained = worker.is_finished();
+        if drained {
+            let _ = worker.join();
+        }
+        (drained, counts)
     }
 }
 

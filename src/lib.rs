@@ -9,6 +9,8 @@
 //! - `record`: shared JSON escaping, FILETIME-to-ISO formatting, and command-line credential redaction.
 //! - `zero_window`: deterministic `CREATE_NO_WINDOW` regression alerts for visible console windows with background
 //!   ancestry, written to a local NDJSON log and optionally forwarded to a loopback Membus v2 namespace.
+//! - `orphan_chain`: deterministic alerts for process chains that outlive their exited launcher, listing every
+//!   member that holds a console window (a console created without `CREATE_NO_WINDOW`).
 //! - `cli`: argument parsing and subcommand dispatch for the `winwatch` binary (Windows-only).
 
 pub mod census;
@@ -16,6 +18,7 @@ pub mod census;
 pub mod cli;
 #[cfg(windows)]
 mod diagnostics;
+pub mod orphan_chain;
 pub mod platform;
 pub mod process_starts;
 pub mod record;

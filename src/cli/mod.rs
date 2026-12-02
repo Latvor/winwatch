@@ -1,13 +1,17 @@
 //! CLI argument parsing and subcommand dispatch for the `winwatch` binary.
 
 use crate::census::windows as census;
+use crate::orphan_chain::{self, History, Rules};
 use crate::sweep;
 use crate::watcher::daemon;
 use crate::watcher::state::POLL_MS;
-use crate::zero_window::{AlertOptions, Detector, MembusTarget};
-use std::path::PathBuf;
+use crate::zero_window::{AlertOptions, Detector, MembusSink, MembusTarget};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates] | orphan-scan [--input FILE | --settle-ms N [--record FILE]] [--launcher NAME ...] [--history FILE ...] [--membus http://127.0.0.1:PORT --membus-namespace NS] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -20,6 +24,7 @@ pub enum Action {
         input: PathBuf,
         detector: Detector,
     },
+    OrphanScan(OrphanScan),
     Recent {
         minutes: u64,
         consoles: bool,
@@ -44,6 +49,9 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
     }
     if verb == "alert-scan" {
         return parse_alert_scan(tail);
+    }
+    if verb == "orphan-scan" {
+        return parse_orphan_scan(tail);
     }
     if verb == "status" && tail.is_empty() {
         return Ok(Action::Status);
@@ -189,6 +197,161 @@ fn parse_alert_scan(args: &[String]) -> Result<Action, String> {
     Ok(Action::AlertScan { input, detector })
 }
 
+/// The default interval between the two live censuses of `orphan-scan`.
+pub const ORPHAN_SETTLE_MS: u64 = 2000;
+/// History files are read from at most this many bytes before their end.
+pub const HISTORY_TAIL_BYTES: u64 = 16 << 20;
+/// How long `orphan-scan` waits for forwarded alerts to drain before exiting.
+const MEMBUS_DRAIN: Duration = Duration::from_secs(5);
+
+/// `orphan-scan` options: a live scan takes two censuses `settle_ms` apart; `input` replays recorded ones.
+#[derive(Debug, PartialEq)]
+pub struct OrphanScan {
+    pub input: Option<PathBuf>,
+    pub history: Vec<PathBuf>,
+    pub rules: Rules,
+    pub settle_ms: u64,
+    pub record: Option<PathBuf>,
+    pub membus: Option<MembusTarget>,
+}
+
+fn parse_orphan_scan(args: &[String]) -> Result<Action, String> {
+    let mut scan = OrphanScan {
+        input: None,
+        history: Vec::new(),
+        rules: Rules::default(),
+        settle_ms: ORPHAN_SETTLE_MS,
+        record: None,
+        membus: None,
+    };
+    let (mut settle, mut membus, mut namespace) = (None, None, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{arg} requires a value"))?;
+        match arg.as_str() {
+            "--input" if scan.input.is_none() => scan.input = Some(PathBuf::from(value)),
+            "--record" if scan.record.is_none() => scan.record = Some(PathBuf::from(value)),
+            "--history" => scan.history.push(PathBuf::from(value)),
+            "--launcher" => scan.rules.add_launcher(value)?,
+            "--settle-ms" if settle.is_none() => {
+                settle = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--settle-ms requires an unsigned integer")?,
+                );
+            }
+            "--membus" if membus.is_none() => membus = Some(value.clone()),
+            "--membus-namespace" if namespace.is_none() => namespace = Some(value.clone()),
+            _ => return Err(format!("unexpected or repeated option: {arg}")),
+        }
+    }
+    if scan.input.is_some() && (settle.is_some() || scan.record.is_some()) {
+        return Err("--settle-ms and --record apply to a live scan, not to --input".into());
+    }
+    scan.settle_ms = settle.unwrap_or(ORPHAN_SETTLE_MS).clamp(100, 60_000);
+    scan.membus = match (membus, namespace) {
+        (None, None) => None,
+        (Some(url), Some(namespace)) => Some(MembusTarget::parse(&url, &namespace)?),
+        _ => return Err("--membus and --membus-namespace are given together".into()),
+    };
+    Ok(Action::OrphanScan(scan))
+}
+
+/// Adds the recorded processes in the last [`HISTORY_TAIL_BYTES`] of `path`.
+fn read_history(history: &mut History, path: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    if len > HISTORY_TAIL_BYTES {
+        reader.seek(SeekFrom::Start(len - HISTORY_TAIL_BYTES))?;
+        // The first line read from the middle of the file is partial.
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    history.read(reader.take(HISTORY_TAIL_BYTES))?;
+    Ok(())
+}
+
+fn write_snapshots(path: &Path, snapshots: &[orphan_chain::Snapshot]) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for snapshot in snapshots {
+        writeln!(out, "{}", snapshot.ndjson())?;
+    }
+    out.flush()
+}
+
+/// Scans for orphaned launcher chains; exit 0 without alerts, 3 with alerts, 1 when a census or an
+/// input cannot be read or decided.
+fn orphan_scan(scan: &OrphanScan) -> i32 {
+    let snapshots = match &scan.input {
+        Some(input) => {
+            let read = std::fs::File::open(input)
+                .map_err(|e| e.to_string())
+                .and_then(|file| orphan_chain::read_snapshots(BufReader::new(file)));
+            match read {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
+                    eprintln!("winwatch: {}: {error}", input.display());
+                    return 1;
+                }
+            }
+        }
+        None => {
+            let first = orphan_chain::collect();
+            std::thread::sleep(Duration::from_millis(scan.settle_ms));
+            vec![first, orphan_chain::collect()]
+        }
+    };
+    if let Some(record) = &scan.record
+        && let Err(error) = write_snapshots(record, &snapshots)
+    {
+        eprintln!("winwatch: {}: {error}", record.display());
+        return 1;
+    }
+    let mut history = History::default();
+    for path in &scan.history {
+        if let Err(error) = read_history(&mut history, path) {
+            eprintln!("winwatch: {}: {error}", path.display());
+            return 1;
+        }
+    }
+    let report = match orphan_chain::detect(&scan.rules, &snapshots, &history) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("winwatch: {error}");
+            return 1;
+        }
+    };
+    let sink = scan.membus.clone().map(MembusSink::start);
+    for alert in &report.alerts {
+        let line = alert.ndjson();
+        println!("{line}");
+        if let Some(sink) = &sink {
+            sink.offer_record(alert.key(), line);
+        }
+    }
+    if let Some(sink) = sink {
+        let (drained, counts) = sink.finish(MEMBUS_DRAIN);
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        eprintln!(
+            "winwatch: membus delivered {}, failed {}, dropped {}{}",
+            read(&counts.delivered),
+            read(&counts.failed),
+            read(&counts.dropped),
+            if drained { "" } else { ", undelivered at exit" }
+        );
+    }
+    eprintln!(
+        "winwatch: {} orphan chain alert(s) from {} orphan root(s) confirmed across {} snapshot(s); {} unverified row(s)",
+        report.alerts.len(),
+        report.orphans,
+        snapshots.len(),
+        report.unverified
+    );
+    if report.alerts.is_empty() { 0 } else { 3 }
+}
+
 /// Replays retained window records; exit 0 without alerts, 3 with alerts, 1 when the input cannot be read.
 fn alert_scan(input: &std::path::Path, detector: &Detector) -> i32 {
     let file = match std::fs::File::open(input) {
@@ -230,6 +393,7 @@ pub fn run_main() -> i32 {
             alerts,
         } => daemon::run(poll_ms, consoles, alerts),
         Action::AlertScan { input, detector } => alert_scan(&input, &detector),
+        Action::OrphanScan(scan) => orphan_scan(&scan),
         Action::Recent { minutes, consoles } => daemon::recent(minutes, consoles),
         Action::ProjectRecent { minutes, consoles } => {
             crate::diagnostics::recent(&daemon::home(), minutes, consoles)
@@ -287,6 +451,72 @@ mod tests {
             options.membus,
             Some(MembusTarget::parse("http://127.0.0.1:18421", "alerts-ns").unwrap())
         );
+    }
+
+    #[test]
+    fn orphan_scan_parses_live_and_replay_options() {
+        let Ok(Action::OrphanScan(scan)) = parse(&[
+            "orphan-scan",
+            "--launcher",
+            "job-runner*",
+            "--history",
+            "windows.jsonl",
+            "--history",
+            "consoles.jsonl",
+            "--settle-ms",
+            "5",
+            "--record",
+            "snapshots.jsonl",
+            "--membus",
+            "http://127.0.0.1:18421",
+            "--membus-namespace",
+            "alerts-ns",
+        ]) else {
+            panic!("orphan-scan options must parse");
+        };
+        let mut rules = Rules::default();
+        rules.add_launcher("job-runner*").unwrap();
+        assert_eq!(
+            scan,
+            OrphanScan {
+                input: None,
+                history: vec!["windows.jsonl".into(), "consoles.jsonl".into()],
+                rules,
+                settle_ms: 100,
+                record: Some("snapshots.jsonl".into()),
+                membus: Some(MembusTarget::parse("http://127.0.0.1:18421", "alerts-ns").unwrap()),
+            }
+        );
+        assert_eq!(
+            parse(&["orphan-scan", "--input", "s.jsonl"]),
+            Ok(Action::OrphanScan(OrphanScan {
+                input: Some("s.jsonl".into()),
+                history: Vec::new(),
+                rules: Rules::default(),
+                settle_ms: ORPHAN_SETTLE_MS,
+                record: None,
+                membus: None,
+            }))
+        );
+        for args in [
+            &["orphan-scan", "--input", "a", "--settle-ms", "5"][..],
+            &["orphan-scan", "--input", "a", "--record", "b"],
+            &["orphan-scan", "--input", "a", "--input", "b"],
+            &["orphan-scan", "--settle-ms", "x"],
+            &["orphan-scan", "--launcher", "a*b"],
+            &["orphan-scan", "--launcher"],
+            &["orphan-scan", "--membus", "http://127.0.0.1:1"],
+            &[
+                "orphan-scan",
+                "--membus",
+                "http://192.0.2.1:1",
+                "--membus-namespace",
+                "n",
+            ],
+            &["orphan-scan", "--consoles", "x"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
