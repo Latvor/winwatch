@@ -2,6 +2,7 @@
 
 use crate::platform::ffi::{self, *};
 use crate::record::{iso, js, js_opt};
+use crate::sweep::handoff::{self, Mode};
 use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, recent_from, write_state_atomic};
 use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot, window_owner};
 use crate::watcher::state::{
@@ -14,6 +15,7 @@ use crate::zero_window::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,6 +31,8 @@ struct Shared {
     alerting: Option<Alerting>,
     me: u32,
     me_start: u64,
+    can_seal: bool,
+    predecessor: Option<String>,
 }
 
 /// `CREATE_NO_WINDOW` regression alerting for recorded console windows.
@@ -306,7 +310,25 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> boo
 }
 
 pub fn run(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>) -> i32 {
-    let dir = home();
+    run_recorder(poll_ms, log_consoles, alerts, Mode::Publish)
+}
+
+pub(crate) fn run_with_mode(poll_ms: u64, log_consoles: bool, mode: Mode) -> i32 {
+    run_recorder(poll_ms, log_consoles, None, mode)
+}
+
+fn run_recorder(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>, mode: Mode) -> i32 {
+    let root = home();
+    let dir = match &mode {
+        Mode::Shadow(slot) => match handoff::shadow_dir(&root, slot) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("winwatch: cannot create private shadow: {e}");
+                return 1;
+            }
+        },
+        _ => root,
+    };
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("winwatch: cannot make {}: {e}", dir.display());
         return 1;
@@ -318,13 +340,21 @@ pub fn run(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>) -> i3
                 "{} another winwatch holds the lock; exiting",
                 iso(ffi::now_ticks())
             );
-            return 0;
+            return i32::from(mode != Mode::Publish);
         }
         Err(error) => {
             eprintln!("winwatch: {}: {error}", dir.join("winwatch.lock").display());
             return 1;
         }
     };
+    let predecessor = match handoff::prepare(&dir, &mode, log_consoles) {
+        Ok(predecessor) => predecessor,
+        Err(error) => {
+            eprintln!("winwatch: cannot begin recording: {error}");
+            return 1;
+        }
+    };
+    let can_seal = !matches!(mode, Mode::Shadow(_)) && alerts.is_none();
     let alerting = alerts.map(Alerting::start);
     let shared = Shared {
         table: Mutex::new(Table::default()),
@@ -342,6 +372,8 @@ pub fn run(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>) -> i3
         // SAFETY: no arguments.
         me: unsafe { GetCurrentProcessId() },
         me_start: own_start_time(),
+        can_seal,
+        predecessor,
     };
     if SHARED.set(shared).is_err() {
         return 1;
@@ -376,54 +408,71 @@ fn watch_events(s: &'static Shared, dir: PathBuf, started: u64, poll_ms: u64) ->
         eprintln!("winwatch: SetWinEventHook failed (is this an interactive desktop?)");
         return 1;
     }
-    let polling_exited = Arc::new(AtomicBool::new(false));
-    let polling_exited_bg = Arc::clone(&polling_exited);
+    if s.predecessor.is_some()
+        && let Err(error) = handoff::consume(&dir)
+    {
+        // SAFETY: this thread owns the installed hook.
+        unsafe { UnhookWinEvent(hook) };
+        eprintln!("winwatch: cannot claim handoff: {error}");
+        return 1;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let polling_dir = dir.clone();
     let poller = std::thread::spawn(move || {
         struct ExitSignal {
             main_tid: u32,
-            exited: Arc<AtomicBool>,
         }
         impl Drop for ExitSignal {
             fn drop(&mut self) {
-                self.exited.store(true, Ordering::SeqCst);
                 // SAFETY: posts WM_QUIT to wake the main thread's message loop if polling exits or panics.
                 unsafe {
                     PostThreadMessageW(self.main_tid, WM_QUIT, 0, 0);
                 }
             }
         }
-        let _signal = ExitSignal {
-            main_tid,
-            exited: polling_exited_bg,
-        };
-        run_polling(Polling::new(poll_ms), s, &dir, started);
+        let _signal = ExitSignal { main_tid };
+        run_polling(Polling::new(poll_ms), s, &polling_dir, started, &stop_bg)
     });
     println!(
         "{} winwatch {} recording to {}",
         iso(ffi::now_ticks()),
         s.me,
-        home().display()
+        dir.display()
     );
-    if polling_exited.load(Ordering::SeqCst) {
-        let _ = poller.join();
-        eprintln!("winwatch: polling thread exited unexpectedly");
-        return 1;
-    }
-    unsafe {
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+    // SAFETY: the hook and message queue belong to this thread. After unhooking,
+    // no more callbacks can append while the final checkpoint is being sealed.
+    let sealed_exit = unsafe {
+        let status = loop {
+            let status = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if status <= 0 {
+                break status;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if polling_exited.load(Ordering::SeqCst) {
-                break;
+        };
+        UnhookWinEvent(hook) != 0 && status == 0
+    };
+    stop.store(true, Ordering::Release);
+    match poller.join() {
+        Ok(Ok(Some(costs))) if sealed_exit && heartbeat(s, &dir, started, &costs) => {
+            match handoff::seal(&dir, s.me, s.me_start, s.log_consoles) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("winwatch: cannot seal handoff: {error}");
+                    1
+                }
             }
         }
+        Ok(Err(error)) => {
+            eprintln!("winwatch: polling failed: {error}");
+            1
+        }
+        _ => {
+            eprintln!("winwatch: recorder stopped without a sealed handoff");
+            1
+        }
     }
-    if polling_exited.load(Ordering::SeqCst) || poller.is_finished() {
-        let _ = poller.join();
-        eprintln!("winwatch: polling thread exited unexpectedly");
-        return 1;
-    }
-    0
 }
 
 pub fn recent(minutes: u64, consoles: bool) -> i32 {
@@ -453,7 +502,7 @@ pub fn status() -> i32 {
     }
 }
 
-fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
+fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) -> bool {
     let tracked = s
         .table
         .lock()
@@ -461,7 +510,7 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
         .unwrap_or(0);
     let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
     let body = format!(
-        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{}}}\n",
+        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{},\"handoff_enabled\":{},\"handoff_from\":{}}}\n",
         s.me,
         s.me_start,
         js(&iso(started)),
@@ -475,14 +524,26 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) {
         log.consoles,
         s.log_consoles,
         log.errors,
-        js_opt(log.last_error.as_deref())
+        js_opt(log.last_error.as_deref()),
+        s.can_seal,
+        js_opt(s.predecessor.as_deref()),
     );
     drop(log);
-    write_state_atomic(dir, &body, &s.log);
+    write_state_atomic(dir, &body, &s.log)
 }
 
-fn run_polling(mut polling: Polling, shared: &Shared, dir: &Path, started: u64) {
-    loop {
+fn run_polling(
+    mut polling: Polling,
+    shared: &Shared,
+    dir: &Path,
+    started: u64,
+    stop: &AtomicBool,
+) -> io::Result<Option<Costs>> {
+    let request = handoff::request_path(dir, shared.me, shared.me_start);
+    while !stop.load(Ordering::Acquire) {
+        if shared.can_seal && request.try_exists()? {
+            return Ok(Some(polling.costs));
+        }
         let t0 = Instant::now();
         if polling.fill.elapsed() >= Duration::from_secs(FILL_S) {
             poll(shared, Some(&snapshot()), false);
@@ -501,6 +562,7 @@ fn run_polling(mut polling: Polling, shared: &Shared, dir: &Path, started: u64) 
         }
         std::thread::sleep(Duration::from_millis(polling.poll_ms).saturating_sub(t0.elapsed()));
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -548,6 +610,8 @@ mod tests {
             alerting: None,
             me: std::process::id(),
             me_start: own_start_time(),
+            can_seal: true,
+            predecessor: None,
         };
         heartbeat(
             &shared,
@@ -580,6 +644,8 @@ mod tests {
             alerting: None,
             me: std::process::id(),
             me_start: start,
+            can_seal: true,
+            predecessor: None,
         };
         heartbeat(
             &shared,

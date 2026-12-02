@@ -87,7 +87,7 @@ pub(crate) fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<(
     fs::rename(dir.join(name), &first)
 }
 
-pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &Mutex<Log>) {
+pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &Mutex<Log>) -> bool {
     let tmp = dir.join("state.json.tmp");
     let path = dir.join("state.json");
     let result = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path));
@@ -99,7 +99,9 @@ pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &Mutex<Log>) {
         {
             log.error(&tmp, &cleanup);
         }
+        return false;
     }
+    true
 }
 
 /// The top-level `"at"` timestamp string of a JSON record line.

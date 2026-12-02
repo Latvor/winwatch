@@ -3,6 +3,7 @@
 use crate::census::windows as census;
 use crate::orphan_chain::{self, History, Rules};
 use crate::sweep;
+use crate::sweep::handoff::Mode as RecorderMode;
 use crate::watcher::daemon;
 use crate::watcher::state::POLL_MS;
 use crate::zero_window::{AlertOptions, Detector, MembusSink, MembusTarget};
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates] | orphan-scan [--input FILE | --settle-ms N [--record FILE]] [--launcher NAME ...] [--history FILE ...] [--membus http://127.0.0.1:PORT --membus-namespace NS] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates] | orphan-scan [--input FILE | --settle-ms N [--record FILE]] [--launcher NAME ...] [--history FILE ...] [--membus http://127.0.0.1:PORT --membus-namespace NS] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]\n       winwatch run --shadow SLOT | handoff-stop --since CHECKPOINT | run --resume-handoff SEALED_CHECKPOINT";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -19,6 +20,11 @@ pub enum Action {
         poll_ms: u64,
         consoles: bool,
         alerts: Option<AlertOptions>,
+    },
+    HandoffRun {
+        poll_ms: u64,
+        consoles: bool,
+        mode: RecorderMode,
     },
     AlertScan {
         input: PathBuf,
@@ -65,6 +71,7 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
     let mut consoles = false;
     let mut project = false;
     let mut alerts = AlertFlags::default();
+    let mut mode = RecorderMode::Publish;
     let mut tail = tail.iter();
     while let Some(arg) = tail.next() {
         if verb == "run" && alerts.accept(arg, &mut tail)? {
@@ -72,6 +79,18 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
         }
         if arg == "--consoles" && !consoles {
             consoles = true;
+        } else if verb == "run"
+            && mode == RecorderMode::Publish
+            && matches!(arg.as_str(), "--shadow" | "--resume-handoff")
+        {
+            let value = tail
+                .next()
+                .ok_or_else(|| format!("{arg} requires a value"))?;
+            mode = if arg == "--shadow" {
+                RecorderMode::Shadow(value.clone())
+            } else {
+                RecorderMode::Resume(value.clone())
+            };
         } else if arg == "--project" && verb == "recent" && !project {
             project = true;
         } else if arg == numeric_flag && number.is_none() {
@@ -88,10 +107,23 @@ pub fn parse_options(args: &[String]) -> Result<Action, String> {
         }
     }
     Ok(if verb == "run" {
-        Action::Run {
-            poll_ms: number.unwrap_or(POLL_MS).clamp(20, 5000),
-            consoles,
-            alerts: alerts.finish()?,
+        let poll_ms = number.unwrap_or(POLL_MS).clamp(20, 5000);
+        let alerts = alerts.finish()?;
+        if mode == RecorderMode::Publish {
+            Action::Run {
+                poll_ms,
+                consoles,
+                alerts,
+            }
+        } else {
+            if alerts.is_some() {
+                return Err("handoff and shadow collection require alerts to be disabled".into());
+            }
+            Action::HandoffRun {
+                poll_ms,
+                consoles,
+                mode,
+            }
         }
     } else if project {
         let minutes = number.unwrap_or(60);
@@ -392,6 +424,11 @@ pub fn run_main() -> i32 {
             consoles,
             alerts,
         } => daemon::run(poll_ms, consoles, alerts),
+        Action::HandoffRun {
+            poll_ms,
+            consoles,
+            mode,
+        } => daemon::run_with_mode(poll_ms, consoles, mode),
         Action::AlertScan { input, detector } => alert_scan(&input, &detector),
         Action::OrphanScan(scan) => orphan_scan(&scan),
         Action::Recent { minutes, consoles } => daemon::recent(minutes, consoles),

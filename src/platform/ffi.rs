@@ -206,6 +206,7 @@ unsafe extern "system" {
         tid: u32,
         flags: u32,
     ) -> Handle;
+    pub fn UnhookWinEvent(hook: Handle) -> i32;
     pub fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
     pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
     pub fn PostThreadMessageW(tid: u32, msg: u32, wparam: usize, lparam: isize) -> i32;

@@ -642,6 +642,7 @@ impl CensusReport {
         format!(
             concat!(
                 "{{\"schema\":{},\"platform\":{},\"source\":{}{},",
+                "\"coverage\":{{\"scope\":\"one-procfs-mount\",\"kind\":\"sampled-process-census\",\"window_events\":false}},",
                 "\"started_at\":{},\"finished_at\":{},\"boot_id\":{},\"pid_namespace\":{},",
                 "\"collector_pid\":{},\"image_filter\":{},\"enumerated\":{},",
                 "\"identity_unavailable\":{},\"rss_unavailable\":{},\"selected_roots\":{},",

@@ -158,6 +158,23 @@ impl Stream {
         Ok(self.mark)
     }
 
+    pub(super) fn verify_cut(&mut self, from: Mark, cut: Mark) -> io::Result<()> {
+        if from.archive != cut.archive || cut.archive != self.mark.archive {
+            return Err(invalid("retained stream rotated around the handoff cut"));
+        }
+        let cut_len = match (from.current, cut.current, self.mark.current) {
+            (None, None, _) => return Ok(()),
+            (None, Some((id, cut)), Some((end_id, end))) if id == end_id && cut <= end => cut,
+            (Some((id, start)), Some((cut_id, cut)), Some((end_id, end)))
+                if id == cut_id && id == end_id && start <= cut && cut <= end =>
+            {
+                cut
+            }
+            _ => return Err(invalid("retained stream does not contain the handoff cut")),
+        };
+        check_boundary(self.handle.as_mut().expect("verified stream"), cut_len)
+    }
+
     pub(super) fn read_since(
         &mut self,
         from: Mark,

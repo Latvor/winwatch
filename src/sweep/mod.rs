@@ -1,6 +1,7 @@
 //! Checkpoint-based Windows sweep diagnostics over the existing resident's records.
 
 mod attribution;
+pub(crate) mod handoff;
 mod retained;
 
 use crate::platform::ffi::{self, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -26,6 +27,7 @@ pub struct Action(Mode);
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Start,
+    Stop(String),
     AssertZero(Checkpoint),
     ConsoleAttribute(Checkpoint, Agents),
     WindowAttribute(Checkpoint, Agents),
@@ -36,6 +38,12 @@ impl Action {
         match verb {
             "sweep-start" if args.is_empty() => Some(Ok(Self(Mode::Start))),
             "sweep-start" => Some(Err("sweep-start takes no options".into())),
+            "handoff-stop" => Some(match args {
+                [flag, token] if flag == "--since" && Checkpoint::parse(token).is_some() => {
+                    Ok(Self(Mode::Stop(token.clone())))
+                }
+                _ => Err("handoff-stop requires --since CHECKPOINT".into()),
+            }),
             "assert-zero" => Some(parse_query(args, Query::AssertZero).map(Self)),
             "console-attribution" => Some(parse_query(args, Query::Console).map(Self)),
             "window-attribution" => Some(parse_query(args, Query::Window).map(Self)),
@@ -46,6 +54,7 @@ impl Action {
     pub(crate) fn run(self, dir: &Path) -> i32 {
         match self.0 {
             Mode::Start => print_result(start(dir).map(|token| (token, 0))),
+            Mode::Stop(token) => print_result(handoff::stop(dir, &token).map(|cut| (cut, 0))),
             Mode::AssertZero(checkpoint) => print_result(assert_zero(dir, checkpoint)),
             Mode::ConsoleAttribute(checkpoint, agents) => {
                 print_result(attribute(dir, checkpoint, &agents).map(|result| (result, 0)))
@@ -189,8 +198,15 @@ struct RecorderState {
     consoles: bool,
 }
 
-impl RecorderState {
-    fn read(dir: &Path) -> io::Result<Self> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heartbeat {
+    state: RecorderState,
+    can_seal: bool,
+    predecessor: Option<Checkpoint>,
+}
+
+impl Heartbeat {
+    fn read(dir: &Path, require_fresh: bool) -> io::Result<Self> {
         let mut body = String::new();
         File::open(dir.join("state.json"))?
             .take(HEARTBEAT_MAX_BYTES + 1)
@@ -210,35 +226,51 @@ impl RecorderState {
         };
         let at = timestamp(&row).ok_or_else(bad)?;
         let latest = ffi::now_ticks();
-        if at < iso(latest.saturating_sub(HEARTBEAT_MAX_AGE)).as_str()
+        if (require_fresh && at < iso(latest.saturating_sub(HEARTBEAT_MAX_AGE)).as_str())
             || at > iso(latest).as_str()
             || at < iso(process.start).as_str()
         {
             return Err(invalid("stale or out-of-range recorder heartbeat"));
         }
-        Ok(Self {
+        let state = RecorderState {
             process,
             errors,
             consoles: *consoles,
+        };
+        let predecessor = match row.get("handoff_from") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(token)) => Some(Checkpoint::parse(token).ok_or_else(bad)?),
+            _ => return Err(bad()),
+        };
+        Ok(Self {
+            state,
+            can_seal: matches!(row.get("handoff_enabled"), Some(Json::Bool(true))),
+            predecessor,
         })
     }
 }
 
 struct Recorder {
-    state: RecorderState,
+    heartbeat: Heartbeat,
     handle: OwnedHandle,
 }
 
 impl Recorder {
     fn open(dir: &Path) -> io::Result<Self> {
-        let state = RecorderState::read(dir)?;
+        let heartbeat = Heartbeat::read(dir, true)?;
         // SAFETY: a successful handle belongs to this caller and is transferred once.
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, state.process.pid) };
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                heartbeat.state.process.pid,
+            )
+        };
         if raw.is_null() {
             return Err(invalid("recorder process is unavailable"));
         }
         let recorder = Self {
-            state,
+            heartbeat,
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
         };
         recorder.verify_process()?;
@@ -248,14 +280,14 @@ impl Recorder {
     fn verify_process(&self) -> io::Result<()> {
         // SAFETY: the handle is owned by self for the duration of the query.
         let times = unsafe { procs::process_times(self.handle.as_raw_handle()) };
-        if times != Some((self.state.process.start, 0)) {
+        if times != Some((self.heartbeat.state.process.start, 0)) {
             return Err(invalid("recorder process generation is unavailable"));
         }
         Ok(())
     }
 
     fn verify(&self, dir: &Path, directory: FileId) -> io::Result<()> {
-        if RecorderState::read(dir)? != self.state || FileId::directory(dir)? != directory {
+        if Heartbeat::read(dir, true)? != self.heartbeat || FileId::directory(dir)? != directory {
             return Err(invalid(
                 "recorder or collection errors changed during the sweep read",
             ));
@@ -269,7 +301,7 @@ fn start(dir: &Path) -> io::Result<String> {
     let recorder = Recorder::open(dir)?;
     let mut windows = Stream::open(dir, WINDOWS)?;
     let window_mark = windows.checkpoint()?;
-    let consoles = if recorder.state.consoles {
+    let consoles = if recorder.heartbeat.state.consoles {
         let mut stream = Stream::open(dir, CONSOLES)?;
         let mark = stream.checkpoint()?;
         stream.verify()?;
@@ -281,7 +313,7 @@ fn start(dir: &Path) -> io::Result<String> {
     recorder.verify(dir, directory)?;
     Ok(Checkpoint {
         directory,
-        recorder: recorder.state,
+        recorder: recorder.heartbeat.state,
         windows: window_mark,
         consoles,
     }
@@ -295,24 +327,23 @@ fn read(
     mark: Mark,
     limit: u64,
     row: impl FnMut(&Json) -> io::Result<()>,
-) -> io::Result<u64> {
+) -> io::Result<(u64, bool)> {
     let recorder = Recorder::open(dir)?;
-    if recorder.state != checkpoint.recorder || FileId::directory(dir)? != checkpoint.directory {
-        return Err(invalid(
-            "recorder, log directory, or collection errors changed since the checkpoint",
-        ));
+    if FileId::directory(dir)? != checkpoint.directory {
+        return Err(invalid("log directory changed since the checkpoint"));
     }
     let mut stream = Stream::open(dir, name)?;
+    let crossed = handoff::bridge(checkpoint, &recorder, &mut stream, name, mark)?;
     let bytes = stream.read_since(mark, limit, row)?;
     stream.verify()?;
     recorder.verify(dir, checkpoint.directory)?;
-    Ok(bytes)
+    Ok((bytes, crossed))
 }
 
 fn assert_zero(dir: &Path, checkpoint: Checkpoint) -> io::Result<(String, i32)> {
     let mut count = 0;
     let mut first = None;
-    let bytes = read(
+    let (bytes, crossed) = read(
         dir,
         checkpoint,
         WINDOWS,
@@ -334,6 +365,11 @@ fn assert_zero(dir: &Path, checkpoint: Checkpoint) -> io::Result<(String, i32)> 
             Ok(())
         },
     )?;
+    if crossed && count == 0 {
+        return Err(invalid(
+            "a recorder handoff can conceal window observations",
+        ));
+    }
     let (result, code) = if count == 0 { ("pass", 0) } else { ("fail", 3) };
     let first = first.as_deref().unwrap_or("null");
     Ok((
@@ -349,7 +385,7 @@ fn attribute(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io::Result<
         .consoles
         .ok_or_else(|| invalid("the recorder needs --consoles before sweep-start"))?;
     let mut counts = ConsoleCounts::new(agents);
-    let bytes = read(
+    let (bytes, crossed) = read(
         dir,
         checkpoint,
         CONSOLES,
@@ -357,12 +393,12 @@ fn attribute(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io::Result<
         log::CONSOLE_ROLL_BYTES,
         |row| counts.add(row),
     )?;
-    counts.json(bytes)
+    counts.json(bytes, crossed)
 }
 
 fn attribute_windows(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io::Result<String> {
     let mut counts = WindowCounts::new(agents);
-    let bytes = read(
+    let (bytes, crossed) = read(
         dir,
         checkpoint,
         WINDOWS,
@@ -370,5 +406,5 @@ fn attribute_windows(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io:
         log::ROLL_BYTES,
         |row| counts.add(row),
     )?;
-    Ok(counts.json(bytes))
+    Ok(counts.json(bytes, crossed))
 }

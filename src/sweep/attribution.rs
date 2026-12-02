@@ -196,14 +196,14 @@ impl<'a> ConsoleCounts<'a> {
         Ok(())
     }
 
-    pub(super) fn json(self, bytes: u64) -> io::Result<String> {
+    pub(super) fn json(self, bytes: u64, crossed: bool) -> io::Result<String> {
         let mut groups = Groups::new(self.agents);
         let known = self.hosts.len();
         for assignment in self.hosts.into_values() {
             groups.add(assignment)?;
         }
         Ok(format!(
-            r#"{{"schema":"winwatch.console-attribution/1","coverage":"unknown","bytes_read":{bytes},"known_console_hosts":{known},"unattributed_console_hosts":{},"unknown_host_rows":{},"agents":[{}]}}"#,
+            r#"{{"schema":"winwatch.console-attribution/1","coverage":"unknown","recorder_handoff":{crossed},"bytes_read":{bytes},"known_console_hosts":{known},"unattributed_console_hosts":{},"unknown_host_rows":{},"agents":[{}]}}"#,
             groups.unassigned,
             self.unresolved_identity,
             groups.json("console_hosts", true)
@@ -249,9 +249,9 @@ impl<'a> WindowCounts<'a> {
             .add(resolve(self.agents, process, owner, chain, None))
     }
 
-    pub(super) fn json(self, bytes: u64) -> String {
+    pub(super) fn json(self, bytes: u64, crossed: bool) -> String {
         format!(
-            r#"{{"schema":"winwatch.window-attribution/1","coverage":"unknown","bytes_read":{bytes},"visible_windows":{},"known_owner_rows":{},"unattributed_windows":{},"unknown_owner_rows":{},"agents":[{}]}}"#,
+            r#"{{"schema":"winwatch.window-attribution/1","coverage":"unknown","recorder_handoff":{crossed},"bytes_read":{bytes},"visible_windows":{},"known_owner_rows":{},"unattributed_windows":{},"unknown_owner_rows":{},"agents":[{}]}}"#,
             self.known + self.unknown,
             self.known,
             self.groups.unassigned,
