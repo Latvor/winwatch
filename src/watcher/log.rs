@@ -11,6 +11,8 @@ pub(crate) const ROLL_BYTES: u64 = 8 << 20;
 /// Older window files kept: `windows.jsonl.1` (newest) to `windows.jsonl.<WINDOW_GENERATIONS>`.
 pub(crate) const WINDOW_GENERATIONS: u32 = 4;
 pub(crate) const CONSOLE_ROLL_BYTES: u64 = 16 << 20;
+/// Fail-closed read budget for `recent` across all rolled window and console log generations.
+pub(crate) const RECENT_MAX_BYTES: u64 = 128 << 20;
 
 pub(crate) struct Log {
     pub(crate) dir: PathBuf,
@@ -133,11 +135,31 @@ fn recent_with(
     at: u64,
     minutes: u64,
     consoles: bool,
+    row_staged: impl FnMut(),
+    emit: impl FnMut(&str),
+) -> std::io::Result<(usize, String)> {
+    recent_with_budget(
+        dir,
+        at,
+        minutes,
+        consoles,
+        RECENT_MAX_BYTES,
+        row_staged,
+        emit,
+    )
+}
+
+fn recent_with_budget(
+    dir: &Path,
+    at: u64,
+    minutes: u64,
+    consoles: bool,
+    byte_budget: u64,
     mut row_staged: impl FnMut(),
     mut emit: impl FnMut(&str),
 ) -> std::io::Result<(usize, String)> {
     let mut rows = String::new();
-    let since = collect_recent(dir, at, minutes, consoles, None, |line| {
+    let since = collect_recent(dir, at, minutes, consoles, Some(byte_budget), |line| {
         rows.push_str(line);
         rows.push('\n');
         row_staged();
@@ -732,5 +754,39 @@ mod tests {
             line_at("not valid json \"at\":\"2026-10-17T08:30:00.123Z\""),
             None
         );
+    }
+
+    #[test]
+    fn recent_with_budget_fails_closed_when_log_exceeds_byte_budget() {
+        let fixture = Fixture::new("recent-budget-limit");
+        let at = record::UNIX_EPOCH_TICKS + 120 * TICKS_PER_SEC;
+        let row = format!("{{\"kind\":\"window\",\"at\":{},\"pad\":\"{}\"}}\n", js(&iso(at)), "x".repeat(64));
+        fs::write(fixture.0.join("windows.jsonl"), &row).unwrap();
+        let mut emitted = Vec::new();
+        let err = recent_with_budget(
+            &fixture.0,
+            at,
+            5,
+            false,
+            16,
+            || {},
+            |line| emitted.push(line.to_string()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte budget"), "{err}");
+        assert!(emitted.is_empty(), "oversized log must not emit partial rows");
+
+        let (count, _) = recent_with_budget(
+            &fixture.0,
+            at,
+            5,
+            false,
+            row.len() as u64,
+            || {},
+            |line| emitted.push(line.to_string()),
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(emitted.len(), 1);
     }
 }

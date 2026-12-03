@@ -9,6 +9,10 @@ pub(crate) const FILL_S: u64 = 5;
 pub(crate) const HEARTBEAT_S: u64 = 30;
 /// Candidate console hosts a window record lists, nearest to the window first kept; the rest are counted.
 pub(crate) const WINDOW_CONSOLES: usize = 16;
+/// Hard upper bound on buffered console-host observations during spawn bursts.
+pub(crate) const MAX_CONSOLE_CACHE: usize = 1024;
+/// Hard upper bound on per-window debounce entries retained in memory.
+pub(crate) const MAX_SHOWN_CACHE: usize = 4096;
 pub(crate) const CONSOLE_CMDLINE: usize = 300;
 /// Console observations in this interval ending at a console or terminal window observation are candidates.
 pub(crate) const CONSOLE_LOOKBACK: u64 = 10 * TICKS_PER_SEC;
@@ -62,10 +66,12 @@ pub(crate) fn remember_console<T>(
 ) {
     let time = observation.0;
     consoles.push_back(observation);
-    while consoles.front().is_some_and(|c| {
-        time.elapsed.saturating_duration_since(c.0.elapsed)
-            > Duration::from_secs(CONSOLE_LOOKBACK / TICKS_PER_SEC)
-    }) {
+    while consoles.len() > MAX_CONSOLE_CACHE
+        || consoles.front().is_some_and(|c| {
+            time.elapsed.saturating_duration_since(c.0.elapsed)
+                > Duration::from_secs(CONSOLE_LOOKBACK / TICKS_PER_SEC)
+        })
+    {
         consoles.pop_front();
     }
 }
@@ -86,8 +92,19 @@ pub(crate) fn record_show(
         return false;
     }
     shown.insert(window, time);
-    if shown.len() > 4096 {
+    if shown.len() > MAX_SHOWN_CACHE {
         shown.retain(|_, w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT);
+        if shown.len() > MAX_SHOWN_CACHE {
+            let mut entries: Vec<(usize, Instant)> = shown
+                .iter()
+                .filter_map(|(&id, t)| (id != window).then_some((id, t.elapsed)))
+                .collect();
+            entries.sort_unstable_by_key(|&(_, elapsed)| elapsed);
+            let excess = shown.len() - MAX_SHOWN_CACHE;
+            for (id, _) in entries.into_iter().take(excess) {
+                shown.remove(&id);
+            }
+        }
     }
     true
 }
@@ -337,5 +354,44 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn console_cache_caps_burst_at_max_console_cache() {
+        let elapsed = Instant::now();
+        let mut queue = VecDeque::new();
+        let total = MAX_CONSOLE_CACHE + 50;
+        for i in 1..=total {
+            remember_console(
+                &mut queue,
+                cache_sample(i as u32, 100 * TICKS_PER_SEC, elapsed),
+            );
+        }
+        assert_eq!(queue.len(), MAX_CONSOLE_CACHE);
+        assert_eq!(queue.front().unwrap().1.pid, 51);
+        assert_eq!(queue.back().unwrap().1.pid, total as u32);
+    }
+
+    #[test]
+    fn shown_cache_caps_burst_at_max_shown_cache_and_retains_newest() {
+        let base = Instant::now();
+        let mut shown = HashMap::new();
+        let total = MAX_SHOWN_CACHE + 64;
+        for i in 1..=total {
+            let t = ShowTime {
+                wall: 100 * TICKS_PER_SEC + i as u64,
+                elapsed: base + Duration::from_micros(i as u64),
+            };
+            assert!(record_show(&mut shown, i, t, || true));
+        }
+        assert_eq!(shown.len(), MAX_SHOWN_CACHE);
+        assert!(
+            shown.contains_key(&total),
+            "newest window must be retained in the debounce cache"
+        );
+        assert!(
+            !shown.contains_key(&1),
+            "oldest window must be evicted once cache exceeds MAX_SHOWN_CACHE"
+        );
     }
 }

@@ -15,6 +15,10 @@ use crate::record::{js, js_opt, redact};
 
 /// Exited processes are retained for this much elapsed time for parent chains.
 const KEEP_DEAD: Duration = Duration::from_secs(15 * 60);
+/// Hard upper bound on retained exited processes during high-churn workloads.
+pub(crate) const MAX_DEAD_PROCS: usize = 8192;
+/// Hard upper bound on rows collected from one Toolhelp process snapshot.
+pub(crate) const SNAPSHOT_MAX: usize = 65_536;
 /// A chain is read at most this deep.
 pub const CHAIN_MAX: usize = 16;
 /// The console hosts: a new one is started for a console program that gets a console of its own, as its child.
@@ -203,6 +207,14 @@ impl Table {
 
     pub(crate) fn remember_dead(&mut self, process: Proc, elapsed: Instant) {
         self.dead.push_back(Retired { process, elapsed });
+        while self.dead.len() > MAX_DEAD_PROCS
+            || self
+                .dead
+                .front()
+                .is_some_and(|p| elapsed.saturating_duration_since(p.elapsed) > KEEP_DEAD)
+        {
+            self.dead.pop_front();
+        }
     }
 
     /// Names unknown live images from snapshot rows, filling parents only when the handle supplied none.
@@ -344,12 +356,12 @@ fn enumerate_pids(
 
 /// The processes now running by toolhelp: pid -> (parent pid, image name).
 pub fn snapshot() -> HashMap<u32, (u32, String)> {
-    snapshot_with_limit(None).unwrap_or_default()
+    snapshot_with_limit(Some(SNAPSHOT_MAX)).unwrap_or_default()
 }
 
 /// A finite census refuses failed or oversized enumerations rather than reporting a successful empty reading.
 pub fn snapshot_checked() -> Result<HashMap<u32, (u32, String)>, String> {
-    snapshot_with_limit(Some(65_536))
+    snapshot_with_limit(Some(SNAPSHOT_MAX))
 }
 
 fn snapshot_with_limit(limit: Option<usize>) -> Result<HashMap<u32, (u32, String)>, String> {
@@ -424,19 +436,21 @@ pub fn read_census_process(pid: u32) -> Info {
 }
 
 fn read_process_with(pid: u32, census: bool) -> Info {
-    // SAFETY: the handle is checked and closed; buffers are sized as passed.
+    // SAFETY: the handle is checked and immediately owned via RAII OwnedHandle; buffers are sized as passed.
     unsafe {
-        let mut h = OpenProcess(
+        let mut raw = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | if census { PROCESS_VM_READ } else { 0 },
             0,
             pid,
         );
-        if h.is_null() && census {
-            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if raw.is_null() && census {
+            raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         }
-        if h.is_null() {
+        if raw.is_null() {
             return Info::default();
         }
+        let owned = OwnedHandle::from_raw_handle(raw);
+        let h = owned.as_raw_handle();
         let (start, mut exit) = process_times(h).map_or((0, None), |(birth, end)| (birth, Some(end)));
         let ppid = process_parent(h);
         let path = image_path(&mut |buf| {
@@ -470,7 +484,6 @@ fn read_process_with(pid: u32, census: bool) -> Info {
         } else {
             None
         };
-        CloseHandle(h);
         Info {
             start,
             exit,
@@ -1433,5 +1446,30 @@ mod tests {
         assert_eq!(owner.ppid, actual.ppid.unwrap());
         assert_ne!(owner.image, "chrome.exe");
         assert_eq!(actual.exit, Some(0));
+    }
+
+    #[test]
+    fn dead_process_cache_caps_burst_at_max_dead_procs() {
+        let mut table = Table::default();
+        let elapsed = Instant::now();
+        let total = MAX_DEAD_PROCS + 50;
+        for i in 1..=total {
+            table.remember_dead(
+                Proc {
+                    pid: i as u32,
+                    ppid: 1,
+                    start: i as u64,
+                    image: "short.exe".into(),
+                    path: None,
+                    cmdline: None,
+                    seen: i as u64,
+                    gone: Some(i as u64 + 1),
+                },
+                elapsed,
+            );
+        }
+        assert_eq!(table.dead.len(), MAX_DEAD_PROCS);
+        assert_eq!(table.dead.front().unwrap().process.pid, 51);
+        assert_eq!(table.dead.back().unwrap().process.pid, total as u32);
     }
 }

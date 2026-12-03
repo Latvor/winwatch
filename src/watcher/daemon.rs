@@ -489,8 +489,24 @@ pub fn recent(minutes: u64, consoles: bool) -> i32 {
     0
 }
 
+const STATE_MAX_BYTES: u64 = 1 << 20;
+
+fn read_state_bounded(path: &Path, limit: u64) -> io::Result<String> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state file exceeds its byte budget",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub fn status() -> i32 {
-    match fs::read_to_string(home().join("state.json")) {
+    match read_state_bounded(&home().join("state.json"), STATE_MAX_BYTES) {
         Ok(s) => {
             print!("{s}");
             0
@@ -660,5 +676,16 @@ mod tests {
         );
         let body = fs::read_to_string(fixture.0.join("state.json")).unwrap();
         assert!(body.contains(&format!("\"start\":\"{start}\"")), "{body}");
+    }
+
+    #[test]
+    fn read_state_bounded_rejects_oversized_state_file() {
+        let fixture = Fixture::new("state-budget-limit");
+        let path = fixture.0.join("state.json");
+        fs::write(&path, "{\"ok\":true}\n").unwrap();
+        assert_eq!(read_state_bounded(&path, 64).unwrap(), "{\"ok\":true}\n");
+        let err = read_state_bounded(&path, 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("byte budget"), "{err}");
     }
 }

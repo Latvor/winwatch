@@ -8,23 +8,32 @@ use crate::ffi::{
     EnumWindows, GetClassNameW, GetWindowThreadProcessId, Hwnd, IsWindowVisible, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, now_ticks,
 };
-use crate::procs::{process_times, read_process, visit_snapshot};
+use crate::procs::{SNAPSHOT_MAX, process_times, read_process, visit_snapshot};
 use std::ops::ControlFlow;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+/// Hard upper bound on top-level window handles collected in one `EnumWindows` pass.
+const MAX_ENUM_WINDOWS: usize = 65_536;
 
 /// A census of every running process with its creation time, then the console windows.
 ///
 /// A row whose generation cannot be confirmed as running and born before the census began keeps a
 /// zero `start`, so detection counts it as unverified rather than guessing. `complete` is false when
-/// the Toolhelp enumeration failed.
+/// the Toolhelp enumeration failed or exceeded `SNAPSHOT_MAX`.
 pub fn collect() -> Snapshot {
     let at = now_ticks();
     let mut listed = Vec::with_capacity(2048);
-    let complete = visit_snapshot(|pid, ppid, image| {
+    let mut truncated = false;
+    let visit_ok = visit_snapshot(|pid, ppid, image| {
+        if listed.len() >= SNAPSHOT_MAX {
+            truncated = true;
+            return ControlFlow::Break(());
+        }
         listed.push((pid, ppid, String::from_utf16_lossy(image)));
         ControlFlow::Continue(())
     })
     .is_ok();
+    let complete = visit_ok && !truncated;
     let processes = listed
         .into_iter()
         .map(|(pid, ppid, image)| {
@@ -61,6 +70,9 @@ pub fn console_windows() -> Vec<ConsoleWindow> {
     unsafe extern "system" fn each(hwnd: Hwnd, list: isize) -> i32 {
         // SAFETY: `list` is the vector passed below, alive and exclusively borrowed for the call.
         let list = unsafe { &mut *(list as *mut Vec<usize>) };
+        if list.len() >= MAX_ENUM_WINDOWS {
+            return 0;
+        }
         list.push(hwnd as usize);
         1
     }

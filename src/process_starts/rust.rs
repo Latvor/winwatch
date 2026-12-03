@@ -320,10 +320,8 @@ fn validate_rust_tokens(words: &[&str]) -> Result<(), String> {
             "(" => closers.push(")"),
             "[" => closers.push("]"),
             "{" => closers.push("}"),
-            ")" | "]" | "}" => {
-                if closers.pop() != Some(word) {
-                    return Err(format!("unexpected Rust closing delimiter {word}"));
-                }
+            ")" | "]" | "}" if closers.pop() != Some(word) => {
+                return Err(format!("unexpected Rust closing delimiter {word}"));
             }
             _ => {}
         }
