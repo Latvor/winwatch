@@ -30,27 +30,40 @@ impl Log {
 
     /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
     /// `name.<keep>` (replacing it), and so on down, then `name` to `name.1`.
+    /// The recorder lock and log mutex serialize tail inspection, repair, and append.
     pub(crate) fn write(&mut self, name: &str, roll: u64, keep: u32, line: &str) -> bool {
         let path = self.dir.join(name);
         let res = (|| {
             let open = || {
                 OpenOptions::new()
                     .create(true)
+                    .truncate(false)
                     .read(true)
-                    .append(true)
+                    .write(true)
                     .open(&path)
             };
             let mut file = open()?;
-            let length = file.metadata()?.len();
+            let mut length = file.metadata()?.len();
             if length != 0 {
                 file.seek(SeekFrom::End(-1))?;
                 let mut tail = [0];
                 file.read_exact(&mut tail)?;
                 if tail[0] != b'\n' {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "existing log has an incomplete record append",
-                    ));
+                    // Only newline-terminated records have completed the append.
+                    let complete = completed_prefix(&mut file, length)?;
+                    file.set_len(complete)?;
+                    self.error(
+                        &path,
+                        &std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "recovered incomplete record append by discarding {} bytes",
+                                length - complete
+                            ),
+                        ),
+                    );
+                    length = complete;
+                    file.seek(SeekFrom::Start(length))?;
                 }
             }
             if length > roll {
@@ -74,6 +87,22 @@ impl Log {
         self.windows += 1;
         true
     }
+}
+
+/// Finds the end of the last newline-terminated record without decoding or buffering the tail.
+fn completed_prefix(file: &mut File, mut end: u64) -> std::io::Result<u64> {
+    let mut chunk = [0; 8192];
+    while end != 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let bytes = &mut chunk[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(bytes)?;
+        if let Some(newline) = bytes.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 /// Shifts `name.1`..`name.<keep-1>` up by one (the oldest replaced) and moves `name` to `name.1`.
@@ -288,64 +317,86 @@ mod tests {
     }
 
     #[test]
-    fn recorder_append_refuses_to_join_an_unfinished_tail() {
-        for (name, other) in [
-            ("windows.jsonl", "consoles.jsonl"),
-            ("consoles.jsonl", "windows.jsonl"),
+    fn recorder_recovers_partial_window_and_console_appends() {
+        for (name, kind) in [
+            ("windows.jsonl", "window"),
+            ("consoles.jsonl", "console-host"),
         ] {
-            let fixture = Fixture::new(&format!("unfinished-append-{name}"));
+            let fixture = Fixture::new(&format!("recover-append-{name}"));
             let path = fixture.0.join(name);
-            let partial =
-                "{\"at\":\"1970-01-01T00:30:00.000Z\",\"owner\":{\"cmdline\":\"authored-marker";
-            fs::write(&path, partial).unwrap();
+            let previous =
+                format!("{{\"kind\":\"{kind}\",\"id\":1}}\r\n{{\"kind\":\"{kind}\",\"id\":2}}\n");
+            let mut contents = previous.as_bytes().to_vec();
+            contents.extend_from_slice(b"{\"title\":\"unfinished ");
+            contents.resize(contents.len() + 16_384, b'x');
+            contents.extend_from_slice(b"\xf0\x9f");
+            let discarded = contents.len() - previous.len();
+            fs::write(&path, contents).unwrap();
+
             let mut log = fixture.log();
-            log.write(name, u64::MAX, 4, "{\"id\":\"next\"}");
-            assert_eq!(log.errors, 1, "an unfinished append must be reported");
-            assert!(
-                log.last_error
-                    .as_deref()
-                    .unwrap()
-                    .contains("incomplete record append")
-            );
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                partial,
-                "do not join a new record onto the unfinished tail"
-            );
-            log.write(other, u64::MAX, 1, "{\"id\":\"other-stream\"}");
-            assert_eq!(
-                log.errors, 1,
-                "an independent healthy stream must keep working"
-            );
-            assert_eq!(
-                fs::read_to_string(fixture.0.join(other)).unwrap(),
-                "{\"id\":\"other-stream\"}\n"
-            );
+            let mut expected = previous;
+            for id in [3, 4] {
+                let row = format!("{{\"kind\":\"{kind}\",\"id\":{id}}}");
+                let written = if kind == "window" {
+                    log.write_window(&row)
+                } else {
+                    log.write(name, CONSOLE_ROLL_BYTES, 1, &row)
+                };
+                assert!(
+                    written,
+                    "{name} must accept record {id} after a torn append"
+                );
+                expected.push_str(&row);
+                expected.push('\n');
+            }
+            assert_eq!(log.errors, 1, "report one recovery for {name}");
+            assert!(log.last_error.as_deref().unwrap().ends_with(&format!(
+                "{name}: recovered incomplete record append by discarding {discarded} bytes"
+            )));
+            let actual = fs::read_to_string(&path).unwrap();
+            assert_eq!(actual, expected);
+            for row in actual.lines() {
+                assert!(crate::process_starts::parse_json(row).is_ok(), "{row}");
+            }
+            assert_eq!(log.windows, if kind == "window" { 2 } else { 0 });
         }
     }
 
     #[test]
-    fn recorder_append_checks_completion_before_rotation() {
+    fn recorder_recovers_log_with_no_terminated_record() {
+        let fixture = Fixture::new("recover-no-newline");
+        let name = "consoles.jsonl";
+        let path = fixture.0.join(name);
+        fs::write(&path, r#"{"id":"missing-newline"}"#).unwrap();
+        let mut log = fixture.log();
+        assert!(log.write(name, 1, 1, r#"{"id":"next"}"#));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"id\":\"next\"}\n");
+        assert!(!fixture.0.join("consoles.jsonl.1").exists());
+        assert_eq!(log.errors, 1);
+    }
+
+    #[test]
+    fn recorder_repairs_incomplete_tail_before_rotation() {
         let fixture = Fixture::new("unfinished-before-roll");
         let name = "windows.jsonl";
-        let partial = "{\"at\":\"1970-01-01T00:30:00.000Z\",\"unfinished\":";
-        fs::write(fixture.0.join(name), partial).unwrap();
-        fs::write(fixture.0.join("windows.jsonl.1"), "retained-one\n").unwrap();
-        fs::write(fixture.0.join("windows.jsonl.2"), "retained-two\n").unwrap();
+        let committed = "{\"id\":\"current\"}\n";
+        let archived = "{\"id\":\"retained\"}\n";
+        fs::write(fixture.0.join(name), format!("{committed}{{\"partial\":")).unwrap();
+        fs::write(fixture.0.join("windows.jsonl.1"), archived).unwrap();
         let mut log = fixture.log();
-        log.write(name, 1, 2, "{\"id\":\"next\"}");
+        assert!(log.write(name, 1, 2, r#"{"id":"next"}"#));
+        assert_eq!(log.errors, 1);
         assert_eq!(
-            log.errors, 1,
-            "rotation must not conceal an unfinished append"
+            fs::read_to_string(fixture.0.join(name)).unwrap(),
+            "{\"id\":\"next\"}\n"
         );
-        assert_eq!(fs::read_to_string(fixture.0.join(name)).unwrap(), partial);
         assert_eq!(
             fs::read_to_string(fixture.0.join("windows.jsonl.1")).unwrap(),
-            "retained-one\n"
+            committed
         );
         assert_eq!(
             fs::read_to_string(fixture.0.join("windows.jsonl.2")).unwrap(),
-            "retained-two\n"
+            archived
         );
     }
 
