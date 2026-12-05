@@ -3,11 +3,12 @@
 use crate::platform::ffi::{self, *};
 use crate::record::{iso, js, js_opt};
 use crate::sweep::handoff::{self, Mode};
+use crate::watcher::health::CollectionHealth;
 use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, recent_from, write_state_atomic};
-use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot, window_owner};
+use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot_checked, window_owner};
 use crate::watcher::state::{
-    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, ShowTime,
-    TERMINAL_IMAGES, WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
+    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, ShowTime, TERMINAL_IMAGES,
+    WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
 };
 use crate::zero_window::{
     ALERT_GENERATIONS, ALERT_LOG, ALERT_ROLL_BYTES, AlertOptions, Detector, MembusSink,
@@ -125,8 +126,7 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
         Ok(list) => list,
         Err(error) => {
             let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.errors += 1;
-            log.last_error = Some(format!("process enumeration: {error}"));
+            log.record_error(format!("process enumeration: {error}"));
             return; // An unavailable observation supplies no evidence of process exits.
         }
     };
@@ -169,6 +169,21 @@ fn poll(s: &Shared, named: Option<&HashMap<u32, (u32, String)>>, baseline: bool)
         log.consoles += 1;
         if let Some(line) = line {
             log.write("consoles.jsonl", CONSOLE_ROLL_BYTES, 1, &line);
+        }
+    }
+}
+
+fn checked_names(
+    log: &Mutex<Log>,
+    snapshot: impl FnOnce() -> Result<HashMap<u32, (u32, String)>, String>,
+) -> Option<HashMap<u32, (u32, String)>> {
+    match snapshot() {
+        Ok(names) => Some(names),
+        Err(error) => {
+            log.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(format!("process snapshot: {error}"));
+            None
         }
     }
 }
@@ -356,22 +371,34 @@ fn run_recorder(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>, 
     };
     let can_seal = !matches!(mode, Mode::Shadow(_)) && alerts.is_none();
     let alerting = alerts.map(Alerting::start);
+    // SAFETY: no arguments.
+    let me = unsafe { GetCurrentProcessId() };
+    let me_start = own_start_time();
+    let health = match CollectionHealth::create(me, me_start) {
+        Ok(health) => health,
+        Err(error) => {
+            eprintln!("winwatch: cannot create collection error signal: {error}");
+            return 1;
+        }
+    };
+    let mut log = Log {
+        dir: dir.clone(),
+        windows: 0,
+        consoles: 0,
+        errors: 0,
+        last_error: None,
+        health: Some(health),
+    };
+    log.repair_streams();
     let shared = Shared {
         table: Mutex::new(Table::default()),
         consoles: Mutex::new(VecDeque::new()),
         shown: Mutex::new(HashMap::new()),
-        log: Mutex::new(Log {
-            dir: dir.clone(),
-            windows: 0,
-            consoles: 0,
-            errors: 0,
-            last_error: None,
-        }),
+        log: Mutex::new(log),
         log_consoles,
         alerting,
-        // SAFETY: no arguments.
-        me: unsafe { GetCurrentProcessId() },
-        me_start: own_start_time(),
+        me,
+        me_start,
         can_seal,
         predecessor,
     };
@@ -380,7 +407,7 @@ fn run_recorder(poll_ms: u64, log_consoles: bool, alerts: Option<AlertOptions>, 
     }
     let s = SHARED.get().expect("set");
     let started = ffi::now_ticks();
-    poll(s, Some(&snapshot()), true);
+    poll(s, checked_names(&s.log, snapshot_checked).as_ref(), true);
     watch_events(s, dir, started, poll_ms)
 }
 
@@ -524,9 +551,9 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) -> bool {
         .lock()
         .map(|t| t.alive.len() + t.dead.len())
         .unwrap_or(0);
-    let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
     let body = format!(
-        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"last_error\":{},\"handoff_enabled\":{},\"handoff_from\":{}}}\n",
+        "{{\"pid\":{},\"start\":\"{}\",\"started\":{},\"at\":{},\"polls\":{},\"poll_us_avg\":{},\"fills\":{},\"fill_us_avg\":{},\"tracked\":{},\"windows\":{},\"consoles\":{},\"consoles_written\":{},\"write_errors\":{},\"live_error_signal\":{},\"last_error\":{},\"handoff_enabled\":{},\"handoff_from\":{}}}\n",
         s.me,
         s.me_start,
         js(&iso(started)),
@@ -540,12 +567,13 @@ fn heartbeat(s: &Shared, dir: &Path, started: u64, c: &Costs) -> bool {
         log.consoles,
         s.log_consoles,
         log.errors,
+        log.health.is_some(),
         js_opt(log.last_error.as_deref()),
         s.can_seal,
         js_opt(s.predecessor.as_deref()),
     );
-    drop(log);
-    write_state_atomic(dir, &body, &s.log)
+    // Keep the log locked until the matching error count is visible to readers.
+    write_state_atomic(dir, &body, &mut log)
 }
 
 fn run_polling(
@@ -556,13 +584,18 @@ fn run_polling(
     stop: &AtomicBool,
 ) -> io::Result<Option<Costs>> {
     let request = handoff::request_path(dir, shared.me, shared.me_start);
+    let mut published_errors = 0;
     while !stop.load(Ordering::Acquire) {
         if shared.can_seal && request.try_exists()? {
             return Ok(Some(polling.costs));
         }
         let t0 = Instant::now();
         if polling.fill.elapsed() >= Duration::from_secs(FILL_S) {
-            poll(shared, Some(&snapshot()), false);
+            poll(
+                shared,
+                checked_names(&shared.log, snapshot_checked).as_ref(),
+                false,
+            );
             polling.costs.fills += 1;
             polling.costs.fill_us += t0.elapsed().as_micros();
             polling.fill = Instant::now();
@@ -572,8 +605,11 @@ fn run_polling(
             polling.costs.poll_us += t0.elapsed().as_micros();
         }
         let beat_now = Instant::now();
-        if polling.heartbeat_due(beat_now) {
-            heartbeat(shared, dir, started, &polling.costs);
+        let errors = shared.log.lock().unwrap_or_else(|e| e.into_inner()).errors;
+        if (errors != published_errors || polling.heartbeat_due(beat_now))
+            && heartbeat(shared, dir, started, &polling.costs)
+        {
+            published_errors = errors;
             polling.mark_heartbeat(beat_now);
         }
         std::thread::sleep(Duration::from_millis(polling.poll_ms).saturating_sub(t0.elapsed()));
@@ -603,6 +639,7 @@ mod tests {
                 consoles: 0,
                 errors: 0,
                 last_error: None,
+                health: None,
             }
         }
     }
@@ -676,6 +713,25 @@ mod tests {
         );
         let body = fs::read_to_string(fixture.0.join("state.json")).unwrap();
         assert!(body.contains(&format!("\"start\":\"{start}\"")), "{body}");
+    }
+
+    #[test]
+    fn snapshot_failure_is_distinct_from_a_successful_empty_snapshot() {
+        let fixture = Fixture::new("snapshot-failure");
+        let log = Mutex::new(fixture.log());
+        assert!(
+            checked_names(&log, || Ok(HashMap::new()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(log.lock().unwrap().errors, 0);
+        assert!(checked_names(&log, || Err("enumeration failed".into())).is_none());
+        let log = log.lock().unwrap();
+        assert_eq!(log.errors, 1);
+        assert_eq!(
+            log.last_error.as_deref(),
+            Some("process snapshot: enumeration failed")
+        );
     }
 
     #[test]

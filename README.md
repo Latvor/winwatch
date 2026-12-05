@@ -67,8 +67,11 @@ hosts, with up to 1 MiB per appended record. Start a fresh sweep after an unavai
 window of observation cannot be recovered.
 
 These bounds apply to retained observations. Coverage is unknown because the resident can miss callbacks and
-short-lived processes, and its heartbeat reports collection errors periodically. Attribution uses birth-compatible
-recorded ancestry.
+short-lived processes. Attribution uses birth-compatible recorded ancestry. When process snapshot
+enumeration fails, the recorder reports a collection error and continues with process handle data.
+New recorders also signal collection errors while the updated count is pending, so a sweep refuses
+that interval even when the heartbeat is still fresh. Older recorder generations expose errors through
+their heartbeat alone.
 
 ### Alerting on `CREATE_NO_WINDOW` regressions
 
@@ -201,9 +204,15 @@ The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user
   - `chain`: the owner's parents, nearest first;
   - `consoles`: for a console or terminal window, hosts first observed in the inclusive 10 s interval ending at the window observation, each with its host, client and the client's chain. A known host birth after the window is excluded; unknown birth remains recorded as unknown. This is an observation-time interval, not proof that every host was born within it.
 - `consoles.jsonl` (with `--consoles`, rolled at 16 MiB). Attempts a `console-host` record for each host first recognized by polling; callback-first discovery or later naming can omit a host. Each carries the host, its client (the console program it was started for, which is its parent) and the client's chain, with command lines cut to 300 characters.
-- `state.json`, the heartbeat, rewritten every 30 s. It holds counts, the average poll cost and any write error.
+- `state.json`, the heartbeat, rewritten every 30 s and on the next polling pass after a collection error.
+  It holds counts, the average poll cost and the last collection or write error.
 
-Before appending or rotating a nonempty log, the recorder reads its final byte through the append handle. An unfinished record leaves that file and its archives intact and reports a write error in the heartbeat. Later records cannot be joined onto that tail and conceal the incomplete append. Other healthy log streams continue. This requires read access as well as append access to existing logs; no automatic truncation or repair is performed. The resident lock and in-process log mutex coordinate recorder writers, not external programs that ignore them.
+The recorder checks each existing active JSONL stream for an unfinished final record at startup, even
+when the corresponding console or alert collection is disabled. It also checks the stream before each
+append. If the last record lacks a newline, it truncates the unfinished bytes, preserves the completed
+records and archives, and records the recovery as a collection error. This requires read and write
+access to the existing logs. Readers retry or fail if they encounter an unfinished record before repair.
+The resident lock and the recorder's log mutex coordinate writers that use those locks.
 
 A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `start` is the creation FILETIME as a decimal string. A parent the record never saw is `{pid, unknown: true}`.
 

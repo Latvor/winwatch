@@ -240,7 +240,8 @@ impl<'a> JsonParser<'a> {
 }
 
 pub fn parse_json(text: &str) -> Result<Json, String> {
-    parse_json_with_max_depth(text, usize::MAX)
+    const MAX_JSON_DEPTH: usize = 128;
+    parse_json_with_max_depth(text, MAX_JSON_DEPTH)
 }
 
 pub(crate) fn parse_json_with_max_depth(text: &str, depth: usize) -> Result<Json, String> {

@@ -58,13 +58,13 @@ struct PyBindings {
 }
 
 fn unwrap_py_parens(mut expr: &[PyTok]) -> &[PyTok] {
-    while expr.len() >= 2 && expr.first().map(|t| t.text.as_str()) == Some("(") && expr.last().map(|t| t.text.as_str()) == Some(")") {
+    while expr.len() >= 2 && expr.first().is_some_and(|t| t.is_op("(")) && expr.last().is_some_and(|t| t.is_op(")")) {
         let mut depth = 0i32;
         let mut wraps_all = true;
         for (idx, tok) in expr.iter().enumerate() {
-            match tok.text.as_str() {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => {
+            match tok.operator() {
+                Some("(" | "[" | "{") => depth += 1,
+                Some(")" | "]" | "}") => {
                     depth -= 1;
                     if depth == 0 && idx + 1 < expr.len() {
                         wraps_all = false;
@@ -88,10 +88,10 @@ fn split_top_level<'a>(toks: &'a [PyTok], sep: &str) -> Vec<&'a [PyTok]> {
     let mut start = 0usize;
     let mut depth = 0i32;
     for (idx, tok) in toks.iter().enumerate() {
-        match tok.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
-            s if depth == 0 && s == sep => {
+        match tok.operator() {
+            Some("(" | "[" | "{") => depth += 1,
+            Some(")" | "]" | "}") => depth -= 1,
+            Some(s) if depth == 0 && s == sep => {
                 parts.push(&toks[start..idx]);
                 start = idx + 1;
             }
@@ -112,14 +112,14 @@ fn parse_py_call_args(call_toks: &[PyTok]) -> PyCallArgs {
         if part.is_empty() {
             continue;
         }
-        if part.len() >= 2 && part[0].text == "*" && part[1].text == "*" {
+        if part.len() >= 2 && part[0].is_op("*") && part[1].is_op("*") {
             has_kwargs_unpack = true;
             continue;
         }
         if part.len() >= 3
             && part[0].kind == "id"
-            && part[1].text == "="
-            && part.get(2).map(|t| t.text.as_str()) != Some("=")
+            && part[1].is_op("=")
+            && !part.get(2).is_some_and(|t| t.is_op("="))
         {
             kw.insert(part[0].text.clone(), part[2..].to_vec());
         } else {
@@ -152,13 +152,13 @@ fn split_py_ternary(expr: &[PyTok]) -> Option<(&[PyTok], &[PyTok], &[PyTok])> {
     let mut if_pos = None;
     let mut else_pos = None;
     for (idx, tok) in expr.iter().enumerate() {
-        match tok.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
-            "if" if depth == 0 && tok.kind == "id" && if_pos.is_none() => {
+        match tok.operator() {
+            Some("(" | "[" | "{") => depth += 1,
+            Some(")" | "]" | "}") => depth -= 1,
+            None if depth == 0 && tok.kind == "id" && tok.text == "if" && if_pos.is_none() => {
                 if_pos = Some(idx);
             }
-            "else" if depth == 0 && tok.kind == "id" && if_pos.is_some() => {
+            None if depth == 0 && tok.kind == "id" && tok.text == "else" && if_pos.is_some() => {
                 else_pos = Some(idx);
                 break;
             }
@@ -174,7 +174,7 @@ fn split_py_ternary(expr: &[PyTok]) -> Option<(&[PyTok], &[PyTok], &[PyTok])> {
 
 fn is_module_attr(toks: &[PyTok], target_mod: &str, attr: &str, bindings: &PyBindings) -> bool {
     let toks = unwrap_py_parens(toks);
-    if toks.len() == 3 && toks[0].kind == "id" && toks[1].text == "." && toks[2].kind == "id" && toks[2].text == attr {
+    if toks.len() == 3 && toks[0].kind == "id" && toks[1].is_op(".") && toks[2].kind == "id" && toks[2].text == attr {
         let resolved = bindings
             .mod_aliases
             .get(&toks[0].text)
@@ -199,14 +199,16 @@ fn eval_windows_predicate(cond: &[PyTok], bindings: &PyBindings) -> Option<bool>
     // sys.platform.startswith("win")
     if cond.len() == 8
         && cond[0].kind == "id"
-        && cond[1].text == "."
+        && cond[1].is_op(".")
+        && cond[2].kind == "id"
         && cond[2].text == "platform"
-        && cond[3].text == "."
+        && cond[3].is_op(".")
+        && cond[4].kind == "id"
         && cond[4].text == "startswith"
-        && cond[5].text == "("
+        && cond[5].is_op("(")
         && cond[6].kind == "str"
         && cond[6].text == "win"
-        && cond[7].text == ")"
+        && cond[7].is_op(")")
     {
         let resolved = bindings
             .mod_aliases
@@ -222,15 +224,15 @@ fn eval_windows_predicate(cond: &[PyTok], bindings: &PyBindings) -> Option<bool>
     let mut op_idx = None;
     let mut is_eq = true;
     for i in 0..cond.len().saturating_sub(1) {
-        match cond[i].text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
-            "=" if depth == 0 && cond[i + 1].text == "=" => {
+        match cond[i].operator() {
+            Some("(" | "[" | "{") => depth += 1,
+            Some(")" | "]" | "}") => depth -= 1,
+            Some("=") if depth == 0 && cond[i + 1].is_op("=") => {
                 op_idx = Some(i);
                 is_eq = true;
                 break;
             }
-            "!" if depth == 0 && cond[i + 1].text == "=" => {
+            Some("!") if depth == 0 && cond[i + 1].is_op("=") => {
                 op_idx = Some(i);
                 is_eq = false;
                 break;
@@ -304,7 +306,7 @@ fn eval_creationflags(expr: &[PyTok], bindings: &PyBindings) -> Option<u32> {
         return None;
     }
     // `<subprocess_mod>.<FLAG>`
-    if expr.len() == 3 && expr[0].kind == "id" && expr[1].text == "." && expr[2].kind == "id" {
+    if expr.len() == 3 && expr[0].kind == "id" && expr[1].is_op(".") && expr[2].kind == "id" {
         let resolved = bindings
             .mod_aliases
             .get(&expr[0].text)
@@ -319,8 +321,8 @@ fn eval_creationflags(expr: &[PyTok], bindings: &PyBindings) -> Option<u32> {
     if expr.len() >= 4
         && expr[0].kind == "id"
         && expr[0].text == "getattr"
-        && expr[1].text == "("
-        && expr.last().map(|t| t.text.as_str()) == Some(")")
+        && expr[1].is_op("(")
+        && expr.last().is_some_and(|t| t.is_op(")"))
     {
         let inner = &expr[2..expr.len() - 1];
         let args = split_top_level(inner, ",");
@@ -360,7 +362,7 @@ fn concat_py_strings(expr: &[PyTok]) -> Option<String> {
         if tok.kind == "str" {
             out.push_str(&tok.text);
             expect_str = false;
-        } else if !expect_str && tok.kind == "op" && tok.text == "+" {
+        } else if !expect_str && tok.is_op("+") {
             expect_str = true;
         } else {
             return None;
@@ -383,8 +385,8 @@ fn expr_has_bare_interpreter(expr: &[PyTok]) -> bool {
     }
     // List or tuple literal: inspect only the first element (argv[0]).
     if expr.len() >= 2
-        && ((expr[0].text == "[" && expr.last().map(|t| t.text.as_str()) == Some("]"))
-            || (expr[0].text == "(" && expr.last().map(|t| t.text.as_str()) == Some(")")))
+        && ((expr[0].is_op("[") && expr.last().is_some_and(|t| t.is_op("]")))
+            || (expr[0].is_op("(") && expr.last().is_some_and(|t| t.is_op(")"))))
     {
         let items = split_top_level(&expr[1..expr.len() - 1], ",");
         if let Some(first) = items.first() {
@@ -427,7 +429,7 @@ fn is_partial_callee(callee: &[PyTok], bindings: &PyBindings) -> bool {
         }
         return false;
     }
-    if callee.len() == 3 && callee[0].kind == "id" && callee[1].text == "." && callee[2].text == "partial" {
+    if callee.len() == 3 && callee[0].kind == "id" && callee[1].is_op(".") && callee[2].kind == "id" && callee[2].text == "partial" {
         let resolved = bindings
             .mod_aliases
             .get(&callee[0].text)
@@ -466,7 +468,7 @@ fn resolve_direct_callable(callee: &[PyTok], bindings: &PyBindings) -> Vec<(Stri
             if idx % 2 == 0 {
                 t.kind == "id"
             } else {
-                t.text == "."
+                t.is_op(".")
             }
         })
     {
@@ -583,16 +585,16 @@ fn evaluate_python_site(
 }
 
 fn find_matching_paren(toks: &[PyTok], open_idx: usize) -> Option<usize> {
-    if toks.get(open_idx).map(|t| t.text.as_str()) != Some("(") {
+    if !toks.get(open_idx).is_some_and(|t| t.is_op("(")) {
         return None;
     }
     let mut depth = 0i32;
     for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
-        match tok.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => {
+        match tok.operator() {
+            Some("(" | "[" | "{") => depth += 1,
+            Some(")" | "]" | "}") => {
                 depth -= 1;
-                if depth == 0 && tok.text == ")" {
+                if depth == 0 && tok.is_op(")") {
                     return Some(idx);
                 }
             }
@@ -634,7 +636,7 @@ fn record_symbol_imports(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BT
     };
     let module: String = stmt[1..imp_pos].iter().map(|t| t.text.as_str()).collect();
     let rest = unwrap_py_parens(&stmt[imp_pos + 1..]);
-    if rest.first().map(|t| t.text.as_str()) == Some("*") {
+    if rest.first().is_some_and(|t| t.is_op("*")) {
         bindings.wildcard_import = true;
         if matches!(
             module.as_str(),
@@ -687,7 +689,7 @@ fn bind_py_assignment(stmt: &[PyTok], bindings: &mut PyBindings) {
     let lhs = stmt[0].text.clone();
     let rhs = unwrap_py_parens(&stmt[2..]);
     // Check `lhs = partial(target, ...)`
-    if let Some(open_rel) = rhs.iter().position(|t| t.text == "(")
+    if let Some(open_rel) = rhs.iter().position(|t| t.is_op("("))
         && find_matching_paren(rhs, open_rel) == Some(rhs.len() - 1)
     {
         let callee = &rhs[..open_rel];
@@ -787,11 +789,11 @@ fn process_py_statement(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BTr
     // Strip single-line compound prefix like `if cond:` so `if cond: import subprocess as sp` is parsed.
     let mut depth = 0i32;
     for (idx, tok) in stmt.iter().enumerate() {
-        match tok.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
-            ":" if depth == 0 && idx + 1 < stmt.len() => {
-                if matches!(
+        match tok.operator() {
+            Some("(" | "[" | "{") => depth += 1,
+            Some(")" | "]" | "}") => depth -= 1,
+            Some(":") if depth == 0 && idx + 1 < stmt.len() => {
+                if stmt[0].kind == "id" && matches!(
                     stmt[0].text.as_str(),
                     "if" | "elif" | "else" | "try" | "except" | "finally" | "with" | "for" | "while" | "def" | "class"
                 ) {
@@ -813,22 +815,23 @@ fn process_py_statement(stmt: &[PyTok], bindings: &mut PyBindings, out: &mut BTr
     // Simple assignment.
     if stmt.len() >= 3
         && stmt[0].kind == "id"
-        && stmt[1].text == "="
-        && stmt[2].text != "="
+        && stmt[1].is_op("=")
+        && !stmt[2].is_op("=")
     {
         bind_py_assignment(stmt, bindings);
     }
 }
 
 pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
-    let toks = tokenize_python(text)?;
+    let source = tokenize_python(text)?;
+    let toks = &source.statements;
     let mut out = BTreeSet::new();
     let mut bindings = PyBindings::default();
 
     // Pass 1: collect imports, aliases, constant flag bindings, and functools.partial bindings.
     let mut stmt_start = 0usize;
     for idx in 0..toks.len() {
-        if toks[idx].kind == "nl" || toks[idx].text == ";" {
+        if toks[idx].kind == "nl" || toks[idx].is_op(";") {
             process_py_statement(&toks[stmt_start..idx], &mut bindings, &mut out);
             stmt_start = idx + 1;
         }
@@ -837,27 +840,52 @@ pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
         process_py_statement(&toks[stmt_start..], &mut bindings, &mut out);
     }
 
-    // Pass 2: scan all call sites.
+    // Replacement fields share import and callable bindings but are separate expressions.
+    scan_calls(toks, &mut bindings, &mut out)?;
+    for field in &source.fields {
+        scan_calls(field, &mut bindings, &mut out)?;
+    }
+
+    // Pass 3: inspect any partial binding that was never called locally.
+    for list in bindings.partials.values() {
+        for binding in list {
+            if !binding.called {
+                out.insert(evaluate_python_site(
+                    binding.line,
+                    &binding.target_mod,
+                    &binding.target_leaf,
+                    &binding.bound,
+                    &bindings,
+                ));
+            }
+        }
+    }
+
+    Ok(out.into_iter().collect())
+}
+
+fn scan_calls(toks: &[PyTok], bindings: &mut PyBindings, out: &mut BTreeSet<Site>) -> Result<(), String> {
     for i in 0..toks.len() {
-        if toks[i].text != "(" || i == 0 {
+        if !toks[i].is_op("(") {
             continue;
         }
-        let Some(close_idx) = find_matching_paren(&toks, i) else {
+        let close_idx = find_matching_paren(toks, i).ok_or("unclosed Python call delimiter")?;
+        if i == 0 {
             continue;
-        };
+        }
         let call_args = parse_py_call_args(&toks[i + 1..close_idx]);
 
         // Case A: immediate invocation of partial: `partial(target, ...)(call_args...)`
-        if toks[i - 1].text == ")" {
+        if toks[i - 1].is_op(")") {
             // Walk back to matching '(' of the preceding call
             let mut depth = 0i32;
             let mut prev_open = None;
             for j in (0..i).rev() {
-                match toks[j].text.as_str() {
-                    ")" | "]" | "}" => depth += 1,
-                    "(" | "[" | "{" => {
+                match toks[j].operator() {
+                    Some(")" | "]" | "}") => depth += 1,
+                    Some("(" | "[" | "{") => {
                         depth -= 1;
-                        if depth == 0 && toks[j].text == "(" {
+                        if depth == 0 && toks[j].is_op("(") {
                             prev_open = Some(j);
                             break;
                         }
@@ -869,13 +897,13 @@ pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
                 let mut callee_start = po;
                 while callee_start > 0 {
                     let prev = &toks[callee_start - 1];
-                    if prev.kind == "id" || prev.text == "." {
+                    if prev.kind == "id" || prev.is_op(".") {
                         callee_start -= 1;
                     } else {
                         break;
                     }
                 }
-                if is_partial_callee(&toks[callee_start..po], &bindings) {
+                if is_partial_callee(&toks[callee_start..po], bindings) {
                     let p_args = parse_py_call_args(&toks[po + 1..i - 1]);
                     if let Some(first_pos) = p_args.pos.first() {
                         let bound = PyCallArgs {
@@ -884,13 +912,13 @@ pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
                             has_kwargs_unpack: p_args.has_kwargs_unpack,
                         };
                         let effective = merge_py_call_args(&bound, &call_args);
-                        for (m, leaf) in resolve_direct_callable(first_pos, &bindings) {
+                        for (m, leaf) in resolve_direct_callable(first_pos, bindings) {
                             out.insert(evaluate_python_site(
                                 toks[i].line,
                                 &m,
                                 &leaf,
                                 &effective,
-                                &bindings,
+                                bindings,
                             ));
                         }
                     }
@@ -905,7 +933,7 @@ pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
         // Collect dotted callee ending at `i - 1`
         let mut callee_start = i - 1;
         while callee_start >= 2
-            && toks[callee_start - 1].text == "."
+            && toks[callee_start - 1].is_op(".")
             && toks[callee_start - 2].kind == "id"
         {
             callee_start -= 2;
@@ -931,39 +959,24 @@ pub fn python_sites(text: &str) -> Result<Vec<Site>, String> {
                     &m,
                     &leaf,
                     &effective,
-                    &bindings,
+                    bindings,
                 ));
             }
             continue;
         }
 
         // Case C: direct or aliased process API call
-        let targets = resolve_direct_callable(callee, &bindings);
+        let targets = resolve_direct_callable(callee, bindings);
         for (m, leaf) in targets {
             out.insert(evaluate_python_site(
                 toks[i - 1].line,
                 &m,
                 &leaf,
                 &call_args,
-                &bindings,
+                bindings,
             ));
         }
     }
 
-    // Pass 3: inspect any partial binding that was never called locally.
-    for list in bindings.partials.values() {
-        for binding in list {
-            if !binding.called {
-                out.insert(evaluate_python_site(
-                    binding.line,
-                    &binding.target_mod,
-                    &binding.target_leaf,
-                    &binding.bound,
-                    &bindings,
-                ));
-            }
-        }
-    }
-
-    Ok(out.into_iter().collect())
+    Ok(())
 }

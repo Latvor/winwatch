@@ -1,11 +1,11 @@
 //! Rotating JSONL record storage, atomic heartbeat publishing, and bounded recent-record reads.
 
+use super::health::CollectionHealth;
 use crate::platform::ffi;
 use crate::record::{TICKS_PER_SEC, iso};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 pub(crate) const ROLL_BYTES: u64 = 8 << 20;
 /// Older window files kept: `windows.jsonl.1` (newest) to `windows.jsonl.<WINDOW_GENERATIONS>`.
@@ -20,12 +20,66 @@ pub(crate) struct Log {
     pub(crate) consoles: u64,
     pub(crate) errors: u64,
     pub(crate) last_error: Option<String>,
+    pub(crate) health: Option<CollectionHealth>,
 }
 
 impl Log {
     pub(crate) fn error(&mut self, path: &Path, error: &std::io::Error) {
+        self.record_error(format!("{}: {error}", path.display()));
+    }
+
+    pub(crate) fn record_error(&mut self, message: String) {
+        if let Some(health) = &self.health {
+            health.mark_error();
+        }
         self.errors += 1;
-        self.last_error = Some(format!("{}: {error}", path.display()));
+        self.last_error = Some(message);
+    }
+
+    /// Repair streams left by a previous generation, even if the new recorder will not write them.
+    pub(crate) fn repair_streams(&mut self) {
+        for name in [
+            "windows.jsonl",
+            "consoles.jsonl",
+            crate::zero_window::ALERT_LOG,
+        ] {
+            let path = self.dir.join(name);
+            let result = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(mut file) => self.repair_tail(&path, &mut file).map(|_| ()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.error(&path, &error);
+            }
+        }
+    }
+
+    fn repair_tail(&mut self, path: &Path, file: &mut File) -> std::io::Result<u64> {
+        let length = file.metadata()?.len();
+        if length == 0 {
+            return Ok(0);
+        }
+        file.seek(SeekFrom::End(-1))?;
+        let mut tail = [0];
+        file.read_exact(&mut tail)?;
+        if tail[0] == b'\n' {
+            return Ok(length);
+        }
+        let complete = completed_prefix(file, length)?;
+        file.set_len(complete)?;
+        self.error(
+            path,
+            &std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "recovered incomplete record append by discarding {} bytes",
+                    length - complete
+                ),
+            ),
+        );
+        file.seek(SeekFrom::Start(complete))?;
+        Ok(complete)
     }
 
     /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
@@ -43,29 +97,7 @@ impl Log {
                     .open(&path)
             };
             let mut file = open()?;
-            let mut length = file.metadata()?.len();
-            if length != 0 {
-                file.seek(SeekFrom::End(-1))?;
-                let mut tail = [0];
-                file.read_exact(&mut tail)?;
-                if tail[0] != b'\n' {
-                    // Only newline-terminated records have completed the append.
-                    let complete = completed_prefix(&mut file, length)?;
-                    file.set_len(complete)?;
-                    self.error(
-                        &path,
-                        &std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "recovered incomplete record append by discarding {} bytes",
-                                length - complete
-                            ),
-                        ),
-                    );
-                    length = complete;
-                    file.seek(SeekFrom::Start(length))?;
-                }
-            }
+            let length = self.repair_tail(&path, &mut file)?;
             if length > roll {
                 drop(file);
                 roll_files(&self.dir, name, keep)?;
@@ -118,18 +150,23 @@ pub(crate) fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<(
     fs::rename(dir.join(name), &first)
 }
 
-pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &Mutex<Log>) -> bool {
+pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &mut Log) -> bool {
     let tmp = dir.join("state.json.tmp");
     let path = dir.join("state.json");
     let result = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path));
     if let Err(error) = result {
-        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
         log.error(&path, &error);
         if let Err(cleanup) = fs::remove_file(&tmp)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
             log.error(&tmp, &cleanup);
         }
+        return false;
+    }
+    if let Some(health) = &log.health
+        && let Err(error) = health.mark_published()
+    {
+        log.record_error(format!("cannot clear collection error signal: {error}"));
         return false;
     }
     true
@@ -243,7 +280,8 @@ pub(crate) fn collect_recent(
             file.take(remaining.saturating_add(1))
                 .read_to_string(&mut body)
                 .map_err(|error| record_read_error(path, error))?;
-            *remaining = remaining.checked_sub(body.len() as u64)
+            *remaining = remaining
+                .checked_sub(body.len() as u64)
                 .ok_or_else(|| std::io::Error::other("retained read exceeds its byte budget"))?;
         } else {
             file.read_to_string(&mut body)
@@ -306,6 +344,7 @@ mod tests {
                 consoles: 0,
                 errors: 0,
                 last_error: None,
+                health: None,
             }
         }
     }
@@ -360,6 +399,33 @@ mod tests {
             }
             assert_eq!(log.windows, if kind == "window" { 2 } else { 0 });
         }
+    }
+
+    #[test]
+    fn startup_repairs_inactive_streams_before_any_append() {
+        let fixture = Fixture::new("startup-recovery");
+        let at = ffi::now_ticks();
+        let console = format!("{{\"kind\":\"console-host\",\"at\":\"{}\"}}", iso(at));
+        let path = fixture.0.join("consoles.jsonl");
+        fs::write(&path, format!("{console}\n{{\"torn\":")).unwrap();
+        let alerts = fixture.0.join(crate::zero_window::ALERT_LOG);
+        fs::write(&alerts, b"\xff").unwrap();
+        let archived = fixture.0.join("consoles.jsonl.1");
+        fs::write(&archived, b"{}\n").unwrap();
+        let mut log = fixture.log();
+
+        log.repair_streams();
+        let mut report = Vec::new();
+        let (count, _) =
+            recent_from(&fixture.0, at, 1, true, |row| report.push(row.to_owned())).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(report, [console]);
+        assert_eq!(fs::read(&alerts).unwrap(), b"");
+        assert_eq!(fs::read(&archived).unwrap(), b"{}\n");
+        assert!(!fixture.0.join("windows.jsonl").exists());
+        assert_eq!(log.errors, 2);
+        log.repair_streams();
+        assert_eq!(log.errors, 2, "startup recovery is idempotent");
     }
 
     #[test]
@@ -811,7 +877,11 @@ mod tests {
     fn recent_with_budget_fails_closed_when_log_exceeds_byte_budget() {
         let fixture = Fixture::new("recent-budget-limit");
         let at = record::UNIX_EPOCH_TICKS + 120 * TICKS_PER_SEC;
-        let row = format!("{{\"kind\":\"window\",\"at\":{},\"pad\":\"{}\"}}\n", js(&iso(at)), "x".repeat(64));
+        let row = format!(
+            "{{\"kind\":\"window\",\"at\":{},\"pad\":\"{}\"}}\n",
+            js(&iso(at)),
+            "x".repeat(64)
+        );
         fs::write(fixture.0.join("windows.jsonl"), &row).unwrap();
         let mut emitted = Vec::new();
         let err = recent_with_budget(
@@ -825,7 +895,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("byte budget"), "{err}");
-        assert!(emitted.is_empty(), "oversized log must not emit partial rows");
+        assert!(
+            emitted.is_empty(),
+            "oversized log must not emit partial rows"
+        );
 
         let (count, _) = recent_with_budget(
             &fixture.0,

@@ -7,7 +7,7 @@ mod retained;
 use crate::platform::ffi::{self, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use crate::process_starts::{Json, parse_json_with_max_depth};
 use crate::record::{TICKS_PER_SEC, iso, js};
-use crate::watcher::{log, procs};
+use crate::watcher::{health::CollectionHealth, log, procs};
 use attribution::{Agents, ConsoleCounts, Process, WindowCounts};
 use retained::{FileId, Mark, Stream, event_at, invalid, timestamp};
 use std::fs::File;
@@ -198,6 +198,7 @@ struct RecorderState {
 struct Heartbeat {
     state: RecorderState,
     can_seal: bool,
+    live_error_signal: bool,
     predecessor: Option<Checkpoint>,
 }
 
@@ -238,11 +239,32 @@ impl Heartbeat {
             Some(Json::String(token)) => Some(Checkpoint::parse(token).ok_or_else(bad)?),
             _ => return Err(bad()),
         };
+        let live_error_signal = match row.get("live_error_signal") {
+            None => false,
+            Some(Json::Bool(enabled)) => *enabled,
+            _ => return Err(bad()),
+        };
         Ok(Self {
             state,
+            live_error_signal,
             can_seal: matches!(row.get("handoff_enabled"), Some(Json::Bool(true))),
             predecessor,
         })
+    }
+
+    fn read_live(dir: &Path) -> io::Result<Self> {
+        let heartbeat = Self::read(dir, true)?;
+        if heartbeat.live_error_signal {
+            let process = heartbeat.state.process;
+            CollectionHealth::check(process.pid, process.start)?;
+            // An error might have been published and its signal reset after the first read.
+            if Self::read(dir, true)? != heartbeat {
+                return Err(invalid(
+                    "recorder or collection errors changed during the heartbeat read",
+                ));
+            }
+        }
+        Ok(heartbeat)
     }
 }
 
@@ -253,7 +275,7 @@ struct Recorder {
 
 impl Recorder {
     fn open(dir: &Path) -> io::Result<Self> {
-        let heartbeat = Heartbeat::read(dir, true)?;
+        let heartbeat = Heartbeat::read_live(dir)?;
         // SAFETY: a successful handle belongs to this caller and is transferred once.
         let raw = unsafe {
             OpenProcess(
@@ -283,7 +305,7 @@ impl Recorder {
     }
 
     fn verify(&self, dir: &Path, directory: FileId) -> io::Result<()> {
-        if Heartbeat::read(dir, true)? != self.heartbeat || FileId::directory(dir)? != directory {
+        if Heartbeat::read_live(dir)? != self.heartbeat || FileId::directory(dir)? != directory {
             return Err(invalid(
                 "recorder or collection errors changed during the sweep read",
             ));
@@ -403,4 +425,84 @@ fn attribute_windows(dir: &Path, checkpoint: Checkpoint, agents: &Agents) -> io:
         |row| counts.add(row),
     )?;
     Ok(counts.json(bytes, crossed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watcher::daemon::own_start_time;
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn sweep_refuses_an_append_failure_before_and_after_heartbeat_publication() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+
+        let pid = std::process::id();
+        let birth = own_start_time();
+        let dir = Fixture(
+            std::env::temp_dir().join(format!("winwatch-sweep-collection-error-{pid}-{birth}")),
+        );
+        fs::create_dir(&dir.0).unwrap();
+        let mut log = log::Log {
+            dir: dir.0.clone(),
+            windows: 0,
+            consoles: 0,
+            errors: 0,
+            last_error: None,
+            health: Some(CollectionHealth::create(pid, birth).unwrap()),
+        };
+        let heartbeat = |errors| {
+            format!(
+                r#"{{"pid":{pid},"start":"{birth}","at":"{}","write_errors":{errors},"consoles_written":false,"live_error_signal":true}}"#,
+                iso(ffi::now_ticks()),
+            )
+        };
+        let archive = dir.0.join("windows.jsonl.1");
+        fs::write(&archive, b"{}\n").unwrap();
+        assert!(log.write_window("{}"));
+        assert!(log::write_state_atomic(&dir.0, &heartbeat(0), &mut log));
+        let anchor = Checkpoint::parse(&start(&dir.0).unwrap()).unwrap();
+        assert_eq!(assert_zero(&dir.0, anchor).unwrap().1, 0);
+
+        let gate = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&archive)
+            .unwrap();
+        // Force the next append to roll an archive whose handle forbids renaming.
+        assert!(!log.write(WINDOWS, 0, log::WINDOW_GENERATIONS, "{}"));
+        assert_eq!(log.errors, 1);
+        assert_eq!(Heartbeat::read(&dir.0, true).unwrap().state.errors, 0);
+        let err = assert_zero(&dir.0, anchor).unwrap_err();
+        assert!(err.to_string().contains("pending publication"), "{err}");
+        assert!(start(&dir.0).is_err());
+
+        fs::create_dir(dir.0.join("state.json.tmp")).unwrap();
+        let errors = log.errors;
+        assert!(!log::write_state_atomic(
+            &dir.0,
+            &heartbeat(errors),
+            &mut log
+        ));
+        let err = assert_zero(&dir.0, anchor).unwrap_err();
+        assert!(err.to_string().contains("pending publication"), "{err}");
+        fs::remove_dir(dir.0.join("state.json.tmp")).unwrap();
+        drop(gate);
+
+        let errors = log.errors;
+        assert!(log::write_state_atomic(
+            &dir.0,
+            &heartbeat(errors),
+            &mut log
+        ));
+        assert!(assert_zero(&dir.0, anchor).is_err());
+        let fresh = Checkpoint::parse(&start(&dir.0).unwrap()).unwrap();
+        assert_eq!(assert_zero(&dir.0, fresh).unwrap().1, 0);
+    }
 }

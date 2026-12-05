@@ -129,6 +129,16 @@ unsafe extern "system" {
     pub fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     pub fn CloseHandle(h: Handle) -> i32;
     pub fn GetLastError() -> u32;
+    pub fn CreateEventW(
+        security: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    pub fn SetEvent(event: Handle) -> i32;
+    pub fn ResetEvent(event: Handle) -> i32;
+    pub fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
     pub fn K32EnumProcesses(pids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     pub fn K32GetProcessMemoryInfo(

@@ -464,3 +464,141 @@ fn checked_launch_site_adapter_preserves_complete_source_rows() {
         Err(LaunchSiteErrorV2::InvalidPython(_))
     ));
 }
+
+#[test]
+fn python_string_tokens_do_not_close_calls_or_split_arguments() {
+    let source = r#"
+import subprocess as sp
+sp.run(['git', ')', '(', ']', '[', '}', '{', ',', ';', ':', '='],
+       cwd=';', creationflags=sp.CREATE_NO_WINDOW)
+sp.run('git', ',' + ')' + '(', creationflags=sp.CREATE_NEW_CONSOLE)
+"#;
+    let sites = python_sites(source).unwrap();
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert_eq!(sites[0].problem, None);
+    assert!(
+        sites[1]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("defeats windowless launch")
+    );
+}
+
+#[test]
+fn python_mismatched_or_unclosed_code_delimiters_fail_closed() {
+    for source in [
+        "subprocess.run(['git']",
+        "subprocess.run(['git')]",
+        "(1",
+        "]",
+    ] {
+        let error = python_sites(source).unwrap_err();
+        assert!(error.contains("delimiter"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn raw_triple_strings_preserve_escaped_quotes_without_swallowing_the_next_call() {
+    let source = r#"
+import subprocess as sp
+text = r'''\''''
+sp.run(['git'], creationflags=sp.CREATE_NEW_CONSOLE)
+# '''
+"#;
+    let sites = python_sites(source).unwrap();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].line, 4);
+    assert!(
+        sites[0]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("defeats windowless launch")
+    );
+}
+
+#[test]
+fn python_lf_and_crlf_continuations_match_inside_single_quoted_strings() {
+    for prefix in ["", "r"] {
+        let lf = format!(
+            "import subprocess as sp\nvalue = {prefix}'a\\\nb'\nsp.run(['git'], creationflags=sp.CREATE_NO_WINDOW)\n"
+        );
+        let expected = python_sites(&lf).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].line, 4);
+        assert_eq!(python_sites(&lf.replace('\n', "\r\n")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn python_format_fields_scan_calls_but_ignore_literal_braces_and_text() {
+    let source = r#"
+import subprocess as sp
+run = sp.run
+safe = f"{run(['git'], creationflags=sp.CREATE_NO_WINDOW)!r}"
+ignored = f"{{sp.run(['git'])}}"
+nested = f"{0:{sp.run(['git'], creationflags=sp.CREATE_NEW_CONSOLE)}}"
+same_quote = f"{sp.run(["git"], creationflags=sp.CREATE_NO_WINDOW)}"
+debug = f"{sp.run(['git'], creationflags=sp.CREATE_NO_WINDOW)=}"
+multiline = f"""{
+    sp.run(['git'], creationflags=sp.CREATE_NO_WINDOW)  # } is a comment
+}"""
+template = t"{sp.run(['git'], creationflags=sp.CREATE_NO_WINDOW)}"
+"#;
+    let sites = python_sites(source).unwrap();
+    assert_eq!(
+        sites.iter().map(|site| site.line).collect::<Vec<_>>(),
+        [4, 6, 7, 8, 10, 12]
+    );
+    assert!(
+        sites[1]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("defeats windowless launch")
+    );
+    assert!(
+        sites
+            .iter()
+            .enumerate()
+            .all(|(i, site)| i == 1 || site.problem.is_none())
+    );
+}
+
+#[test]
+fn malformed_or_deep_python_format_fields_fail_closed() {
+    for source in [
+        r#"f"{}""#,
+        r#"f"{call(]}""#,
+        r#"f"{value!x}""#,
+        r#"f"{value:{arg}""#,
+    ] {
+        assert!(python_sites(source).is_err(), "{source}");
+    }
+    let nested = format!("{}x{}", "f'{".repeat(40), "}'".repeat(40));
+    assert!(
+        python_sites(&nested)
+            .unwrap_err()
+            .contains("nesting budget")
+    );
+}
+
+#[test]
+fn json_parser_bounds_arrays_and_objects_for_public_readers() {
+    let limit = 128;
+    for (start, end) in [("[", "]"), ("{\"k\":", "}")] {
+        let value = |depth| format!("{}0{}", start.repeat(depth), end.repeat(depth));
+        assert!(parse_json(&value(limit)).is_ok());
+        assert!(
+            parse_json(&value(limit + 1))
+                .unwrap_err()
+                .contains("nesting budget")
+        );
+    }
+    assert!(
+        parse_json(&"[".repeat(100_000))
+            .unwrap_err()
+            .contains("nesting budget")
+    );
+}
