@@ -192,7 +192,7 @@ The command creates no children, changes no target process, and requires no resi
 
 ## Records
 
-For a Linux or already-running WSL environment, [PROCFS.md](PROCFS.md) describes the finite zero-dependency Rust
+For a Linux or already-running WSL environment, PROCFS.md describes the finite zero-dependency Rust
 `winwatch-procfs-census` companion. It reports Linux memory semantics separately and does not select or start WSL.
 
 The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user's profile. All records are JSON lines.
@@ -323,7 +323,7 @@ The receiving workflow runs the zero-dependency Rust `winwatch-process-starts` b
 to check Python and Rust process starts for windowless creation and explicit interpreter
 selection, using the shared in-process `winwatch::source_lexer` module (also built as
 the standalone portable `winwatch-source-lexer` binary).
-See [the source-check guide](tools/PROCESS_STARTS.md)
+See the source-check guide
 for local commands, evidence records and the limits of source inspection.
 
 The portable library entry point is `winwatch::process_starts::inspect_launch_sites`
@@ -394,3 +394,5 @@ source tree, authorship and commit message. Original repository history remains 
 The command launchers originated in machine-tools revisions `39d2be179b041513bef442d2883f9d65a2473488` and
 `41eef9fe068db605ed71e73d3f692247ee56a9e6`. Their package location is adapted here; the recorder's Rust implementation,
 manifests and original embedded test fixtures are reused without a behavior rewrite. The retained process-table test additionally checks that supplied command-line data reaches both discovered and stored records.
+
+Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-winwatch`).
