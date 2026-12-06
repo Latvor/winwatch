@@ -32,11 +32,19 @@ fn py_flag_val(name: &str) -> Option<u32> {
     }
 }
 
+const DELEGATED: &str = "CREATE_NO_WINDOW is missing or delegated; supply exact review evidence";
+
+/// The arguments of one call, or the effective arguments of a call through
+/// `functools.partial` layers, where a later layer's keywords replace earlier ones.
 #[derive(Clone, Debug)]
 struct PyCallArgs {
     pos: Vec<Vec<PyTok>>,
     kw: BTreeMap<String, Vec<PyTok>>,
     has_kwargs_unpack: bool,
+    /// A `**` mapping is unpacked at a layer strictly later than the layer that last
+    /// supplied `creationflags` by keyword, so the mapping can replace the flag. A `**`
+    /// at the same layer cannot: a duplicate keyword raises `TypeError` there.
+    unpack_after_flag: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -130,9 +138,11 @@ fn parse_py_call_args(call_toks: &[PyTok]) -> PyCallArgs {
         pos,
         kw,
         has_kwargs_unpack,
+        unpack_after_flag: false,
     }
 }
 
+/// Applies the later layer `call` over the earlier layer `bound`.
 fn merge_py_call_args(bound: &PyCallArgs, call: &PyCallArgs) -> PyCallArgs {
     let mut pos = bound.pos.clone();
     pos.extend(call.pos.iter().cloned());
@@ -140,10 +150,17 @@ fn merge_py_call_args(bound: &PyCallArgs, call: &PyCallArgs) -> PyCallArgs {
     for (k, v) in &call.kw {
         kw.insert(k.clone(), v.clone());
     }
+    let unpack_after_flag = if call.kw.contains_key("creationflags") {
+        call.unpack_after_flag
+    } else {
+        bound.kw.contains_key("creationflags")
+            && (bound.unpack_after_flag || call.has_kwargs_unpack)
+    };
     PyCallArgs {
         pos,
         kw,
         has_kwargs_unpack: bound.has_kwargs_unpack || call.has_kwargs_unpack,
+        unpack_after_flag,
     }
 }
 
@@ -339,7 +356,9 @@ fn eval_creationflags(expr: &[PyTok], bindings: &PyBindings) -> Option<u32> {
                 .unwrap_or(args[0][0].text.as_str());
             if resolved == "subprocess" {
                 if args.len() == 3 {
-                    // Validate default expression too (e.g. `0`) so forbidden flags aren't smuggled.
+                    // The default is used only where subprocess lacks the flag, which no
+                    // admitted Windows interpreter does, so its value is not the verdict.
+                    // It must still evaluate statically: an opaque default is refused.
                     let _ = eval_creationflags(args[2], bindings)?;
                 }
                 return py_flag_val(&args[1][0].text);
@@ -554,9 +573,7 @@ fn evaluate_python_site(
             Some("DETACHED_PROCESS/CREATE_NEW_CONSOLE defeats windowless launch".to_string())
         }
         Some(v) if (v & NO_WINDOW) != 0 => None,
-        _ => Some(
-            "CREATE_NO_WINDOW is missing or delegated; supply exact review evidence".to_string(),
-        ),
+        _ => Some(DELEGATED.to_string()),
     };
     if is_os || (is_subproc && matches!(leaf, "getoutput" | "getstatusoutput")) {
         why = Some(
@@ -575,6 +592,10 @@ fn evaluate_python_site(
             "bare Python selector: use sys.executable or an explicitly configured interpreter path"
                 .to_string(),
         );
+    }
+    // A clean flag that a later `**` mapping can replace is delegated to that mapping.
+    if why.is_none() && args.unpack_after_flag {
+        why = Some(DELEGATED.to_string());
     }
     Site {
         line,
@@ -700,6 +721,7 @@ fn bind_py_assignment(stmt: &[PyTok], bindings: &mut PyBindings) {
                     pos: p_args.pos[1..].to_vec(),
                     kw: p_args.kw.clone(),
                     has_kwargs_unpack: p_args.has_kwargs_unpack,
+                    unpack_after_flag: p_args.unpack_after_flag,
                 };
                 let mut targets: Vec<(String, String, PyCallArgs)> = Vec::new();
                 for (m, leaf) in resolve_direct_callable(first_pos, bindings) {
@@ -746,6 +768,7 @@ fn bind_py_assignment(stmt: &[PyTok], bindings: &mut PyBindings) {
                     pos: Vec::new(),
                     kw: BTreeMap::new(),
                     has_kwargs_unpack: false,
+                    unpack_after_flag: false,
                 },
                 line: stmt[0].line,
                 called: false,
@@ -910,6 +933,7 @@ fn scan_calls(toks: &[PyTok], bindings: &mut PyBindings, out: &mut BTreeSet<Site
                             pos: p_args.pos[1..].to_vec(),
                             kw: p_args.kw.clone(),
                             has_kwargs_unpack: p_args.has_kwargs_unpack,
+                            unpack_after_flag: p_args.unpack_after_flag,
                         };
                         let effective = merge_py_call_args(&bound, &call_args);
                         for (m, leaf) in resolve_direct_callable(first_pos, bindings) {
@@ -920,6 +944,38 @@ fn scan_calls(toks: &[PyTok], bindings: &mut PyBindings, out: &mut BTreeSet<Site
                                 &effective,
                                 bindings,
                             ));
+                        }
+                        // A partial over a local partial adds a row only for a clean flag that a
+                        // later `**` can replace; the local binding keeps its own row otherwise.
+                        if first_pos.len() == 1
+                            && first_pos[0].kind == "id"
+                            && let Some(existing) = bindings.partials.get(&first_pos[0].text)
+                        {
+                            for prev in existing {
+                                let layered = merge_py_call_args(
+                                    &merge_py_call_args(&prev.bound, &bound),
+                                    &call_args,
+                                );
+                                if !layered.unpack_after_flag {
+                                    continue;
+                                }
+                                let site = |args: &PyCallArgs| {
+                                    evaluate_python_site(
+                                        toks[i].line,
+                                        &prev.target_mod,
+                                        &prev.target_leaf,
+                                        args,
+                                        bindings,
+                                    )
+                                };
+                                let without_unpack = PyCallArgs {
+                                    unpack_after_flag: false,
+                                    ..layered.clone()
+                                };
+                                if site(&without_unpack).problem.is_none() {
+                                    out.insert(site(&layered));
+                                }
+                            }
                         }
                     }
                 }

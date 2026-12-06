@@ -312,6 +312,144 @@ fn python_detects_import_aliases_partials_and_keyword_bare_python() {
     assert_eq!(sites[0].problem, None);
 }
 
+const PARTIAL_HDR: &str = "import functools, subprocess\nopts = {}\n";
+const DELEGATED: &str = "CREATE_NO_WINDOW is missing or delegated; supply exact review evidence";
+
+/// The problem of the last process site, which is the call the case is about.
+fn last_process_problem(body: &str) -> Option<String> {
+    let src = format!("{PARTIAL_HDR}{body}");
+    let sites = python_sites(&src).unwrap();
+    sites
+        .iter()
+        .filter(|s| s.kind.starts_with("subprocess"))
+        .last()
+        .unwrap_or_else(|| panic!("no process site in {src}"))
+        .problem
+        .clone()
+}
+
+#[test]
+fn python_partial_bound_flag_replaceable_by_a_later_kwargs_unpack_is_reported() {
+    // CPython lets keywords from a later layer replace a partial's bound keywords,
+    // so a later `**` mapping can remove CREATE_NO_WINDOW.
+    for body in [
+        // The invoking call unpacks a mapping.
+        "run = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun(['x'], **opts)\n",
+        // A later partial layer unpacks a mapping.
+        "base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun = functools.partial(base, **opts)\nrun(['x'])\n",
+        // An immediate partial(...)(...) call unpacks a mapping.
+        "functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)(['x'], **opts)\n",
+        // An immediate partial over a local partial unpacks a mapping.
+        "base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nfunctools.partial(base, **opts)(['x'])\n",
+        // A later alias of the re-wrapped partial carries the unpack forward.
+        "base = functools.partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nmid = functools.partial(base, **opts)\nrun = mid\nrun(['x'])\n",
+        // Several layers after the flag, one of them unpacking.
+        "a = functools.partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nb = functools.partial(a, cwd='.')\nc = functools.partial(b, **opts)\nc(['x'])\n",
+    ] {
+        assert_eq!(
+            last_process_problem(body).as_deref(),
+            Some(DELEGATED),
+            "{body}"
+        );
+    }
+
+    // A partial that is never called locally is reported by its binding line.
+    let uncalled = format!(
+        "{PARTIAL_HDR}base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun = functools.partial(base, **opts)\n"
+    );
+    let sites = python_sites(&uncalled).unwrap();
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert_eq!(sites[0].line, 3);
+    assert_eq!(sites[0].problem, None, "the flag-only layer stays clean");
+    assert_eq!(sites[1].line, 4);
+    assert_eq!(sites[1].problem.as_deref(), Some(DELEGATED));
+    assert!(!sites[1].interpreter);
+
+    // The diagnostic is reviewable: it is not the forbidden-flag text.
+    assert!(!DELEGATED.contains("defeats windowless launch"));
+}
+
+#[test]
+fn python_partial_kwargs_unpack_keeps_other_verdicts() {
+    // Clean: the flag is supplied at or after the last layer that unpacks a mapping.
+    for body in [
+        // Same-layer explicit flag and `**`: CPython raises TypeError on a duplicate.
+        "subprocess.Popen(['x'], creationflags=subprocess.CREATE_NO_WINDOW, **opts)\n",
+        "run = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW, **opts)\nrun(['x'])\n",
+        "functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW, **opts)(['x'])\n",
+        // The mapping comes first and a later layer supplies the flag, which wins.
+        "run = functools.partial(subprocess.Popen, **opts)\nrun(['x'], creationflags=subprocess.CREATE_NO_WINDOW)\n",
+        "base = functools.partial(subprocess.Popen, **opts)\nrun = functools.partial(base, creationflags=subprocess.CREATE_NO_WINDOW)\nrun(['x'])\n",
+        // The invoking call re-supplies the flag beside its own `**`.
+        "run = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun(['x'], creationflags=subprocess.CREATE_NO_WINDOW, **opts)\n",
+        // A later layer re-supplies the flag beside the `**`.
+        "base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun = functools.partial(base, creationflags=subprocess.CREATE_NO_WINDOW, **opts)\nrun(['x'])\n",
+        // No `**` anywhere.
+        "base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nrun = functools.partial(base, cwd='.')\nrun(['x'])\n",
+        // getattr with a forbidden default stays accepted.
+        "subprocess.Popen(['x'], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', subprocess.CREATE_NEW_CONSOLE))\n",
+    ] {
+        assert_eq!(last_process_problem(body), None, "{body}");
+    }
+
+    // Delegated without a flag stays delegated.
+    for body in [
+        "subprocess.Popen(['x'], **opts)\n",
+        "run = functools.partial(subprocess.Popen, **opts)\nrun(['x'])\n",
+        "subprocess.Popen(['x'], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', foo()))\n",
+    ] {
+        assert_eq!(
+            last_process_problem(body).as_deref(),
+            Some(DELEGATED),
+            "{body}"
+        );
+    }
+
+    // A forbidden flag keeps its forbidden verdict, with or without a later `**`.
+    for body in [
+        "run = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NEW_CONSOLE)\nrun(['x'])\n",
+        "run = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NEW_CONSOLE)\nrun(['x'], **opts)\n",
+        "subprocess.Popen(['x'], creationflags=subprocess.DETACHED_PROCESS, **opts)\n",
+    ] {
+        let problem = last_process_problem(body);
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|p| p.contains("defeats windowless launch")),
+            "{body}: {problem:?}"
+        );
+    }
+
+    // A bare interpreter keeps the interpreter verdict when a later `**` also applies.
+    let bare = format!(
+        "{PARTIAL_HDR}run = functools.partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nrun(['python'], **opts)\n"
+    );
+    let sites = python_sites(&bare).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].interpreter);
+    assert!(sites[0].problem.as_deref().unwrap().contains("bare Python"));
+
+    // A wildcard import keeps the wildcard verdict.
+    let wild = "from shutil import *\nimport functools, subprocess\nopts = {}\nrun = functools.partial(subprocess.run, creationflags=subprocess.CREATE_NO_WINDOW)\nrun(['x'], **opts)\n";
+    let sites = python_sites(wild).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert!(
+        sites[0]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("wildcard imports")
+    );
+
+    // An immediate partial over a local partial adds no row unless a later `**` replaces the flag.
+    let no_unpack = format!(
+        "{PARTIAL_HDR}base = functools.partial(subprocess.Popen, creationflags=subprocess.CREATE_NO_WINDOW)\nfunctools.partial(base, cwd='.')(['x'])\n"
+    );
+    let sites = python_sites(&no_unpack).unwrap();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!((sites[0].line, sites[0].problem.clone()), (3, None));
+}
+
 #[test]
 fn rust_turbofish_command_new_still_detects_bare_python() {
     let src = r#"
