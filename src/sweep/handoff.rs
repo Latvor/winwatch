@@ -5,12 +5,27 @@ use super::{Checkpoint, FileId, Heartbeat, Recorder, Stream, invalid, start};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const PENDING: &str = "handoff.pending";
 const MAX_TOKEN_BYTES: u64 = 512;
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+fn create_stage_file(dir: &Path) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("handoff.pending.{pid}.{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -113,12 +128,20 @@ pub(crate) fn seal(dir: &Path, pid: u32, birth: u64, consoles: bool) -> io::Resu
         }
     }
     let token = start(dir)?;
-    let tmp = dir.join("handoff.pending.tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(token.as_bytes())?;
-    file.sync_all()?;
+    let (tmp, mut file) = create_stage_file(dir)?;
+    let written = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.sync_all());
     drop(file);
-    fs::rename(tmp, dir.join(PENDING))
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dir.join(PENDING)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(crate) fn stop(dir: &Path, token: &str) -> io::Result<String> {
@@ -202,4 +225,73 @@ pub(super) fn bridge(
     };
     stream.verify_cut(start, mark)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::ffi;
+    use crate::record::iso;
+    use crate::watcher::daemon::own_start_time;
+    use crate::watcher::log::{Log, write_state_atomic};
+    use std::sync::atomic::AtomicU64;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "winwatch-handoff-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn seal_uses_unique_temp_without_clobbering_fixed_tmp() {
+        let dir = Dir::new("unique-stage");
+        let pid = std::process::id();
+        let birth = own_start_time();
+        let mut log = Log {
+            dir: dir.0.clone(),
+            windows: 0,
+            consoles: 0,
+            errors: 0,
+            last_error: None,
+            health: None,
+        };
+        let heartbeat = format!(
+            r#"{{"pid":{pid},"start":"{birth}","at":"{}","write_errors":0,"consoles_written":false,"can_seal":true}}"#,
+            iso(ffi::now_ticks()),
+        );
+        assert!(log.write_window("{}"));
+        assert!(write_state_atomic(&dir.0, &heartbeat, &mut log));
+        fs::write(request_path(&dir.0, pid, birth), b"").unwrap();
+        let sentinel = dir.0.join("handoff.pending.tmp");
+        fs::write(&sentinel, "unrelated").unwrap();
+
+        seal(&dir.0, pid, birth, false).unwrap();
+
+        let sealed = pending(&dir.0).unwrap().expect("seal must be published");
+        assert_eq!(sealed.recorder.process.pid, pid);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unrelated");
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("handoff.pending.") && name != "handoff.pending.tmp")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
 }

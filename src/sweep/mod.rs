@@ -483,7 +483,11 @@ mod tests {
         assert!(err.to_string().contains("pending publication"), "{err}");
         assert!(start(&dir.0).is_err());
 
-        fs::create_dir(dir.0.join("state.json.tmp")).unwrap();
+        let state_gate = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.0.join("state.json"))
+            .unwrap();
         let errors = log.errors;
         assert!(!log::write_state_atomic(
             &dir.0,
@@ -492,7 +496,7 @@ mod tests {
         ));
         let err = assert_zero(&dir.0, anchor).unwrap_err();
         assert!(err.to_string().contains("pending publication"), "{err}");
-        fs::remove_dir(dir.0.join("state.json.tmp")).unwrap();
+        drop(state_gate);
         drop(gate);
 
         let errors = log.errors;

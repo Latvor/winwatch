@@ -680,7 +680,20 @@ mod tests {
         let log = shared.log.lock().unwrap();
         assert_eq!(log.errors, 1, "failed heartbeat rename must be reported");
         assert!(log.last_error.as_deref().unwrap().contains("state.json"));
-        assert!(!fixture.0.join("state.json.tmp").exists());
+        let leftover_tmp: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed heartbeat rename left temporary files: {leftover_tmp:?}"
+        );
     }
 
     #[test]

@@ -6,6 +6,22 @@ use crate::record::{TICKS_PER_SEC, iso};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STATE_TMP: AtomicU64 = AtomicU64::new(0);
+
+fn create_state_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_STATE_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("state.json.{pid}.{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 pub(crate) const ROLL_BYTES: u64 = 8 << 20;
 /// Older window files kept: `windows.jsonl.1` (newest) to `windows.jsonl.<WINDOW_GENERATIONS>`.
@@ -151,9 +167,19 @@ pub(crate) fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<(
 }
 
 pub(crate) fn write_state_atomic(dir: &Path, body: &str, log: &mut Log) -> bool {
-    let tmp = dir.join("state.json.tmp");
     let path = dir.join("state.json");
-    let result = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path));
+    let (tmp, mut file) = match create_state_temp(dir) {
+        Ok(created) => created,
+        Err(error) => {
+            log.error(&path, &error);
+            return false;
+        }
+    };
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, &path));
     if let Err(error) = result {
         log.error(&path, &error);
         if let Err(cleanup) = fs::remove_file(&tmp)
@@ -912,5 +938,31 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1);
         assert_eq!(emitted.len(), 1);
+    }
+
+    #[test]
+    fn write_state_atomic_uses_unique_temp_without_clobbering_fixed_tmp() {
+        let fixture = Fixture::new("state-unique-tmp");
+        let sentinel = fixture.0.join("state.json.tmp");
+        fs::write(&sentinel, "unrelated").unwrap();
+        let mut log = Log {
+            dir: fixture.0.clone(),
+            windows: 0,
+            consoles: 0,
+            errors: 0,
+            last_error: None,
+            health: None,
+        };
+        let payload = "{\"pid\":1,\"write_errors\":0}\n";
+        assert!(write_state_atomic(&fixture.0, payload, &mut log));
+        assert_eq!(fs::read_to_string(fixture.0.join("state.json")).unwrap(), payload);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unrelated");
+        let staged_leftovers: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("state.json.") && name != "state.json.tmp")
+            .collect();
+        assert!(staged_leftovers.is_empty(), "{staged_leftovers:?}");
     }
 }
