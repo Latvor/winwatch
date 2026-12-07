@@ -192,8 +192,10 @@ The command creates no children, changes no target process, and requires no resi
 
 ## Records
 
-For a Linux or already-running WSL environment, PROCFS.md describes the finite zero-dependency Rust
-`winwatch-procfs-census` companion. It reports Linux memory semantics separately and does not select or start WSL.
+For a Linux or already-running WSL environment, the finite zero-dependency Rust
+`winwatch-procfs-census` companion (documented natively in Membus `repo-winwatch`,
+where historical `docs/PROCFS.md` was retired) reports Linux memory semantics
+separately and does not select or start WSL.
 
 The record folder is `WINWATCH_HOME`, by default `.pillars/winwatch` in the user's profile. All records are JSON lines.
 
