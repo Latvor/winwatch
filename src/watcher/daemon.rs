@@ -318,7 +318,7 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> boo
     );
     let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());
     let written = log.write_window(&line);
-    if let Some(alerting) = s.alerting.as_ref().filter(|_| consoleish) {
+    if written && let Some(alerting) = s.alerting.as_ref().filter(|_| consoleish) {
         alerting.observe(&line, &mut log);
     }
     written

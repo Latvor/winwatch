@@ -165,7 +165,7 @@ pub fn read_text(path: &Path, limit: usize) -> Result<String, ReadError> {
     if data.len() > limit {
         return Err(ReadError::Invalid("metadata exceeds its byte limit".into()));
     }
-    String::from_utf8(data).map_err(|e| ReadError::Invalid(e.to_string()))
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 pub fn parse_stat(text: &str, pid: u32) -> Result<StatIdentity, String> {
@@ -745,7 +745,7 @@ where
             smaps_rollup = true;
         } else if arg == "--image" {
             i += 1;
-            let Some(v) = argv.get(i) else {
+            let Some(v) = argv.get(i).filter(|v| !v.starts_with("--")) else {
                 return (2, String::new(), "error: --image requires a value\n".into());
             };
             image = Some(v.clone());
@@ -753,7 +753,7 @@ where
             image = Some(v.to_string());
         } else if arg == "--proc-root" {
             i += 1;
-            let Some(v) = argv.get(i) else {
+            let Some(v) = argv.get(i).filter(|v| !v.starts_with("--")) else {
                 return (2, String::new(), "error: --proc-root requires a value\n".into());
             };
             proc_root = Some(PathBuf::from(v));

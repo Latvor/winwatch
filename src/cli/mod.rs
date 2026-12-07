@@ -360,7 +360,7 @@ fn orphan_scan(scan: &OrphanScan) -> i32 {
         let line = alert.ndjson();
         println!("{line}");
         if let Some(sink) = &sink {
-            sink.offer_record(alert.key(), line);
+            sink.send_record_versioned(alert.key(), line);
         }
     }
     if let Some(sink) = sink {

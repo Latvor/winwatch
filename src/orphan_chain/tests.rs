@@ -172,7 +172,7 @@ fn a_recorded_exited_shell_is_named_and_matched() {
     let mut history = History::default();
     // A window record from the resident, whose chain recorded the shell while it ran.
     history.add_line(&format!(
-        r#"{{"kind":"window","at":"x","owner":{{"pid":1300,"ppid":1200,"start":"{}","image":"python.exe","path":"fixture-root\\python.exe","cmdline":null,"alive":true}},"chain":[{{"pid":1000,"ppid":950,"start":"{}","image":"sh.exe","path":null,"cmdline":"sh -c 'timeout 600 bash job.sh'","alive":true}},{{"pid":950,"ppid":900,"start":"{}","image":"node.exe","path":null,"cmdline":"node agent.js","alive":true}}]}}"#,
+        r#"{{"kind":"window","at":"2026-12-01T18:30:05.000Z","owner":{{"pid":1300,"ppid":1200,"start":"{}","image":"python.exe","path":"fixture-root\\python.exe","cmdline":null,"alive":true}},"chain":[{{"pid":1000,"ppid":950,"start":"{}","image":"sh.exe","path":null,"cmdline":"sh -c 'timeout 600 bash job.sh'","alive":true}},{{"pid":950,"ppid":900,"start":"{}","image":"node.exe","path":null,"cmdline":"node agent.js","alive":true}}]}}"#,
         T0 + 3 * SEC,
         T0,
         T0 - SEC
@@ -210,20 +210,37 @@ fn a_non_launcher_root_needs_a_recorded_launcher_parent() {
     assert!(run(&two(&rows, &[])).alerts.is_empty());
 
     let mut history = History::default();
-    history.add(p(
-        1100,
-        1000,
-        T0 + SEC,
-        "timeout.exe",
-        "timeout 600 python worker.py",
-    ));
+    history.add_observed(
+        p(
+            1100,
+            1000,
+            T0 + SEC,
+            "timeout.exe",
+            "timeout 600 python worker.py",
+        ),
+        T0 + 3 * SEC,
+    );
     // An older generation of PID 1100 born after the child cannot be its parent.
-    history.add(p(1100, 1, T0 + 4 * SEC, "sh.exe", ""));
+    history.add_observed(p(1100, 1, T0 + 4 * SEC, "sh.exe", ""), T0 + 5 * SEC);
     let report = detect(&Rules::default(), &two(&rows, &[]), &history).unwrap();
     assert_eq!(report.alerts.len(), 1);
     assert_eq!(
         report.alerts[0].matches,
         vec![(1, Rule::ExitedLauncher("timeout".into()))]
+    );
+
+    // An earlier generation last observed BEFORE the child's birth lacks liveness proof
+    // across PID reuse and must not be attributed as an exited launcher.
+    let mut stale_history = History::default();
+    stale_history.add_observed(
+        p(1100, 1000, T0 - 20 * SEC, "sh.exe", "sh earlier.sh"),
+        T0 - 10 * SEC,
+    );
+    assert!(
+        detect(&Rules::default(), &two(&rows, &[]), &stale_history)
+            .unwrap()
+            .alerts
+            .is_empty()
     );
 
     let mut rules = Rules::default();

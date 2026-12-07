@@ -139,16 +139,26 @@ pub fn redact(cmdline: &str) -> String {
     out
 }
 
-/// Where the value begins (just after `=` or `:`) when the argument is `<secret key>=<value>`.
+/// Where the value begins (just after `=` or `:`) when the argument is `<secret key>=<value>`,
+/// including nested assignments like `-p:SigningPassword=x` or `--env=GITHUB_TOKEN=x`.
 fn key_value_cut(lower: &str) -> Option<usize> {
-    let sep = lower.find(['=', ':'])?;
-    let key = lower[..sep].trim_start_matches('-');
-    let tail = &lower[sep + 1..];
-    if !tail.is_empty() && SECRET_KEYS.iter().any(|k| key.ends_with(k)) {
-        Some(sep + 1)
-    } else {
-        None
+    if lower.contains("://") {
+        return None;
     }
+    let mut start = 0usize;
+    for (idx, ch) in lower.char_indices() {
+        if ch == '=' || ch == ':' {
+            let key = lower[start..idx].trim_start_matches(['-', '/']);
+            let tail = &lower[idx + 1..];
+            if !tail.is_empty() && tail != "[redacted]" && SECRET_KEYS.iter().any(|k| key.ends_with(k)) {
+                return Some(idx + 1);
+            }
+            start = idx + 1;
+        } else if ch == ',' || ch == ';' {
+            start = idx + 1;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

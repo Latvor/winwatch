@@ -242,25 +242,94 @@ impl Snapshot {
     }
 }
 
+/// Parses `YYYY-MM-DDTHH:MM:SS[.fff]Z` into Windows FILETIME ticks (100 ns since 1601-01-01).
+fn parse_iso_ticks(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let hh: u64 = s.get(11..13)?.parse().ok()?;
+    let mm: u64 = s.get(14..16)?.parse().ok()?;
+    let ss: u64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let rest = s.get(19..)?;
+    let ms: u64 = if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.strip_suffix('Z')?;
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = [b'0'; 3];
+        for (i, byte) in digits.bytes().take(3).enumerate() {
+            padded[i] = byte;
+        }
+        std::str::from_utf8(&padded).ok()?.parse().ok()?
+    } else if rest == "Z" {
+        0
+    } else {
+        return None;
+    };
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe as i64 - 719_468;
+    if days_since_epoch < 0 {
+        return None;
+    }
+    let unix_secs = (days_since_epoch as u64)
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)?;
+    let unix_ms = unix_secs.checked_mul(1000)?.checked_add(ms)?;
+    crate::record::UNIX_EPOCH_TICKS.checked_add(unix_ms.checked_mul(10_000)?)
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    process: Process,
+    last_seen: u64,
+}
+
 /// Process generations recorded earlier, used to name exited ancestors.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    by_pid: HashMap<u32, Vec<Process>>,
+    by_pid: HashMap<u32, Vec<HistoryEntry>>,
 }
 
 impl History {
     pub fn add(&mut self, process: Process) {
+        self.add_with_seen(process, None);
+    }
+
+    /// Records a process observed alive at FILETIME `seen_at`, providing liveness proof for
+    /// `start <= child.start <= last_seen`.
+    pub fn add_observed(&mut self, process: Process, seen_at: u64) {
+        self.add_with_seen(process, Some(seen_at));
+    }
+
+    fn add_with_seen(&mut self, process: Process, seen_at: Option<u64>) {
         if process.start == 0 {
             return;
         }
+        let seen_at = seen_at.map_or(process.start, |t| t.max(process.start));
         let rows = self.by_pid.entry(process.pid).or_default();
-        match rows.iter_mut().find(|p| p.start == process.start) {
+        match rows.iter_mut().find(|e| e.process.start == process.start) {
             Some(known) => {
                 // Keep the first complete reading; fill only fields it lacks.
-                known.image = known.image.take().or(process.image);
-                known.cmdline = known.cmdline.take().or(process.cmdline);
+                known.process.image = known.process.image.take().or(process.image);
+                known.process.cmdline = known.process.cmdline.take().or(process.cmdline);
+                known.last_seen = known.last_seen.max(seen_at);
             }
-            None => rows.push(process),
+            None => rows.push(HistoryEntry {
+                process,
+                last_seen: seen_at,
+            }),
         }
     }
 
@@ -270,25 +339,41 @@ impl History {
         let Ok(row) = parse_json(line.trim_end_matches(['\r', '\n'])) else {
             return;
         };
-        self.collect(&row, 0);
+        let seen_at = row
+            .get("at_ticks")
+            .and_then(ticks)
+            .or_else(|| row.get("at").and_then(Json::as_str).and_then(parse_iso_ticks));
+        self.collect(&row, 0, seen_at);
     }
 
-    fn collect(&mut self, value: &Json, depth: usize) {
+    fn collect(&mut self, value: &Json, depth: usize, seen_at: Option<u64>) {
         if depth > MAX_HISTORY_DEPTH {
             return;
         }
         match value {
             Json::Object(fields) => {
+                let local_seen = value
+                    .get("at_ticks")
+                    .and_then(ticks)
+                    .or_else(|| value.get("at").and_then(Json::as_str).and_then(parse_iso_ticks))
+                    .or(seen_at);
                 if let Some(process) = Process::from_json(value) {
-                    self.add(process);
+                    let alive = value
+                        .get("alive")
+                        .and_then(|v| match v {
+                            Json::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(true);
+                    self.add_with_seen(process, alive.then_some(local_seen).flatten());
                 }
                 for field in fields.values() {
-                    self.collect(field, depth + 1);
+                    self.collect(field, depth + 1, local_seen);
                 }
             }
             Json::Array(items) => {
                 for item in items {
-                    self.collect(item, depth + 1);
+                    self.collect(item, depth + 1, seen_at);
                 }
             }
             _ => {}
@@ -305,14 +390,16 @@ impl History {
         Ok(lines)
     }
 
-    /// The generation at `pid` that most recently started no later than `born`: the only one that can
-    /// have been running when a child born at `born` started.
+    /// The generation at `pid` proved alive across `born` (`start <= born <= last_seen`).
+    /// Generations without liveness proof extending to `born` are rejected to avoid false
+    /// attribution across PID reuse when history is sparse.
     fn parent_of(&self, pid: u32, born: u64) -> Option<&Process> {
         self.by_pid
             .get(&pid)?
             .iter()
-            .filter(|p| p.start <= born)
-            .max_by_key(|p| p.start)
+            .filter(|e| e.process.start <= born && born <= e.last_seen)
+            .max_by_key(|e| e.process.start)
+            .map(|e| &e.process)
     }
 }
 

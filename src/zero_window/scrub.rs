@@ -29,8 +29,8 @@ const EXTRA_KEYS: [&str; 8] = [
     "client_secret",
     "sig",
 ];
-/// URL query parameters whose value is a credential.
-const QUERY_KEYS: [&str; 12] = [
+/// URL query/fragment parameters whose value is a credential.
+const QUERY_KEYS: [&str; 17] = [
     "token",
     "access_token",
     "refresh_token",
@@ -43,14 +43,53 @@ const QUERY_KEYS: [&str; 12] = [
     "api_key",
     "key",
     "sig",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "x-goog-signature",
+    "x-goog-credential",
 ];
 
+fn is_powershell_cmdline(cmdline: &str) -> bool {
+    let Some(first) = cmdline.split(' ').find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let bare = first.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let base = bare.rsplit(['/', '\\']).next().unwrap_or(&bare);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    matches!(stem, "powershell" | "pwsh")
+}
+
+/// Matches PowerShell `-EncodedCommand` parameter aliases and prefixes (`-ec`, `-enc`, ...,
+/// `-encodedcommand`, plus `-e`/`-en` on PowerShell command lines and `/` forms).
+fn is_encoded_flag(lower: &str, powershell: bool) -> bool {
+    let Some(name) = lower.strip_prefix('-').or_else(|| lower.strip_prefix('/')) else {
+        return false;
+    };
+    if name == "ec" {
+        return true;
+    }
+    if name.len() >= 3 && "encodedcommand".starts_with(name) {
+        return true;
+    }
+    powershell && !name.is_empty() && "encodedcommand".starts_with(name)
+}
+
+/// Inline encoded-command argument (`-enc:BASE64` or `-EncodedCommand=BASE64`).
+fn encoded_inline_cut(lower: &str, powershell: bool) -> Option<usize> {
+    let sep = lower.find(['=', ':'])?;
+    let flag = &lower[..sep];
+    let tail = &lower[sep + 1..];
+    (!tail.is_empty() && tail != MASK && is_encoded_flag(flag, powershell)).then_some(sep + 1)
+}
+
 /// A command line as an alert carries it. Every rule of [`redact`] applies, and additionally:
-/// URL user information and credential query parameters, the value after `Bearer`/`Basic`,
+/// URL user information and credential query/fragment parameters, the value after `Bearer`/`Basic`,
 /// PowerShell `-EncodedCommand` payloads and a few more credential-named `key=value` arguments
 /// become `[redacted]`. The result is cut at [`ALERT_CMDLINE_MAX`] characters. Scrubbing an
 /// already scrubbed line returns it unchanged.
 pub fn scrub(cmdline: &str) -> String {
+    let powershell = is_powershell_cmdline(cmdline);
     let mut out = String::with_capacity(cmdline.len().min(ALERT_CMDLINE_MAX));
     let mut mask_next = false;
     for (i, part) in cmdline.split(' ').enumerate() {
@@ -69,9 +108,20 @@ pub fn scrub(cmdline: &str) -> String {
             mask_next = false;
             continue;
         }
-        if SCHEME_WORDS.contains(&lower.as_str()) || ENCODED_FLAGS.contains(&lower.as_str()) {
+        if SCHEME_WORDS.contains(&lower.as_str())
+            || ENCODED_FLAGS.contains(&lower.as_str())
+            || is_encoded_flag(&lower, powershell)
+        {
             mask_next = true;
             out.push_str(part);
+            continue;
+        }
+        if let Some(cut) = encoded_inline_cut(&lower, powershell) {
+            let lead = part.len() - part.trim_start_matches(['"', '\'']).len();
+            let trail = part.len() - part.trim_end_matches(['"', '\'']).len();
+            out.push_str(&part[..lead + cut]);
+            out.push_str(MASK);
+            out.push_str(&part[part.len() - trail..]);
             continue;
         }
         if let Some(cut) = extra_key_cut(&lower) {
@@ -90,47 +140,72 @@ pub fn scrub(cmdline: &str) -> String {
     out
 }
 
-/// Where the value begins in `<extra key>=<value>` (the key may carry leading dashes or slashes).
+/// Where the value begins in `<extra key>=<value>` (including nested `-p:Key=Val` / `--env=Key=Val`).
 fn extra_key_cut(lower: &str) -> Option<usize> {
     if lower.contains("://") {
         return None;
     }
-    let sep = lower.find(['=', ':'])?;
-    let key = lower[..sep].trim_start_matches(['-', '/']);
-    let tail = &lower[sep + 1..];
-    (!tail.is_empty() && tail != MASK && EXTRA_KEYS.contains(&key)).then_some(sep + 1)
+    let mut start = 0usize;
+    for (idx, ch) in lower.char_indices() {
+        if ch == '=' || ch == ':' {
+            let key = lower[start..idx].trim_start_matches(['-', '/']);
+            let tail = &lower[idx + 1..];
+            if !tail.is_empty() && tail != MASK && EXTRA_KEYS.contains(&key) {
+                return Some(idx + 1);
+            }
+            start = idx + 1;
+        } else if ch == ',' || ch == ';' {
+            start = idx + 1;
+        }
+    }
+    None
 }
 
-/// Masks `user:password@` and credential query values in each `scheme://` URL inside one argument.
+/// Masks `user:password@` and credential query/fragment values in every `scheme://` URL inside one argument.
 fn scrub_url(part: &str) -> String {
-    let Some(scheme_end) = part.find("://") else {
+    if !part.contains("://") {
         return part.to_owned();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &part[authority_start..];
-    let authority_len = rest.find(['/', '?', '#', '"', '\'']).unwrap_or(rest.len());
-    let authority = &rest[..authority_len];
+    }
     let mut out = String::with_capacity(part.len());
-    out.push_str(&part[..authority_start]);
-    match authority.rfind('@') {
-        Some(at) if &authority[..at] != MASK => {
-            out.push_str(MASK);
-            out.push_str(&authority[at..]);
+    let mut cursor = 0usize;
+    while let Some(rel) = part[cursor..].find("://") {
+        let authority_start = cursor + rel + 3;
+        out.push_str(&part[cursor..authority_start]);
+        let rest = &part[authority_start..];
+        let url_end = rest
+            .find(['"', '\'', ',', ';'])
+            .unwrap_or(rest.len());
+        let url_body = &rest[..url_end];
+        let authority_len = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+        let authority = &url_body[..authority_len];
+        match authority.rfind('@') {
+            Some(at) if &authority[..at] != MASK => {
+                out.push_str(MASK);
+                out.push_str(&authority[at..]);
+            }
+            _ => out.push_str(authority),
         }
-        _ => out.push_str(authority),
-    }
-    let tail = &rest[authority_len..];
-    match tail.find('?') {
-        Some(q) => {
-            out.push_str(&tail[..=q]);
-            let query = &tail[q + 1..];
-            let end = query.find(['#', '"', '\'']).unwrap_or(query.len());
-            let params: Vec<String> = query[..end].split('&').map(scrub_param).collect();
+        let tail = &url_body[authority_len..];
+        let (before_frag, frag) = match tail.find('#') {
+            Some(h) => (&tail[..h], Some(&tail[h + 1..])),
+            None => (tail, None),
+        };
+        match before_frag.find('?') {
+            Some(q) => {
+                out.push_str(&before_frag[..=q]);
+                let params: Vec<String> = before_frag[q + 1..].split('&').map(scrub_param).collect();
+                out.push_str(&params.join("&"));
+            }
+            None => out.push_str(before_frag),
+        }
+        if let Some(frag) = frag {
+            out.push('#');
+            let params: Vec<String> = frag.split('&').map(scrub_param).collect();
             out.push_str(&params.join("&"));
-            out.push_str(&query[end..]);
         }
-        None => out.push_str(tail),
+        cursor = authority_start + url_end;
     }
+    out.push_str(&part[cursor..]);
     out
 }
 

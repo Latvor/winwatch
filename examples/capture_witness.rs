@@ -313,8 +313,14 @@ impl Recorder {
         }
         Ok(())
     }
-    fn heartbeat(&self, path: &Path, at: u64) -> R<String> {
-        heartbeat(&bounded_json(path, 8192)?, self.pid, &self.start, at)
+    fn heartbeat(&self, path: &Path, at: u64) -> R<(String, u64)> {
+        let j = bounded_json(path, 8192)?;
+        let ts = heartbeat(&j, self.pid, &self.start, at)?;
+        let errors = match j.get("errors") {
+            J::Null => 0,
+            other => other.number()?,
+        };
+        Ok((ts, errors))
     }
 }
 fn heartbeat(j: &J, pid: u32, start: &str, at: u64) -> R<String> {
@@ -454,7 +460,7 @@ fn encounter(args: &[String]) -> R<J> {
     let mut recorder = Recorder::open(pid, args[2].clone(), Path::new(&args[3]), args[4].clone())?;
     let begin = clock();
     let timer = Instant::now();
-    let before = recorder.heartbeat(&root.join("state.json"), begin)?;
+    let (before, errors_before) = recorder.heartbeat(&root.join("state.json"), begin)?;
     let mut tail = Tail::open(root.join("windows.jsonl"))?;
     let me = unsafe { GetCurrentProcessId() };
     let start = read_process(me).start.to_string();
@@ -471,16 +477,23 @@ fn encounter(args: &[String]) -> R<J> {
     short.show();
     pump(Duration::from_millis(10));
     short.hide();
+    let encounter_done = iso(clock());
     let mut after = String::new();
+    let mut errors_after = errors_before;
     while timer.elapsed() < Duration::from_secs(40) {
         pump(Duration::from_millis(250));
-        after = recorder.heartbeat(&root.join("state.json"), clock())?;
-        if after > before {
+        let (ts, errs) = recorder.heartbeat(&root.join("state.json"), clock())?;
+        after = ts;
+        errors_after = errs;
+        if after > before && after > encounter_done {
             break;
         }
     }
-    if after <= before {
-        return Err("heartbeat did not advance".into());
+    if after <= before || after <= encounter_done {
+        return Err("heartbeat did not advance after encounter".into());
+    }
+    if errors_after > errors_before {
+        return Err("recorder reported collection errors during encounter; coverage incomplete".into());
     }
     recorder.check()?;
     let end = clock();

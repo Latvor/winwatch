@@ -153,9 +153,20 @@ fn completed_prefix(file: &mut File, mut end: u64) -> std::io::Result<u64> {
     Ok(0)
 }
 
-/// Shifts `name.1`..`name.<keep-1>` up by one (the oldest replaced) and moves `name` to `name.1`.
+/// Shifts `name.1`..`name.<slot-1>` up by one into the lowest missing slot in `1..=keep` (or
+/// replaces `name.<keep>` when all slots exist), then moves `name` to `name.1`. Limiting the shift
+/// to slots below the first gap ensures a retry after a mid-rotation failure completes without
+/// shifting and dropping an already-retained older generation.
 pub(crate) fn roll_files(dir: &Path, name: &str, keep: u32) -> std::io::Result<()> {
-    for k in (1..keep.max(1)).rev() {
+    let keep = keep.max(1);
+    let mut target_slot = keep;
+    for slot in 1..=keep {
+        if !dir.join(format!("{name}.{slot}")).try_exists()? {
+            target_slot = slot;
+            break;
+        }
+    }
+    for k in (1..target_slot).rev() {
         let from = dir.join(format!("{name}.{k}"));
         if from.try_exists()? {
             let to = dir.join(format!("{name}.{}", k + 1));
@@ -775,6 +786,21 @@ mod tests {
         roll_files(&dir, "c.jsonl", 1).unwrap();
         assert_eq!(read("c.jsonl.1").as_deref(), Some("b"));
         assert_eq!(read("c.jsonl.2"), None);
+
+        // Retry after mid-rotation failure (.1->.2 failed leaving a hole at .2) must not drop .4 (g2)
+        let retry_dir = dir.join("retry");
+        fs::create_dir_all(&retry_dir).unwrap();
+        fs::write(retry_dir.join("w.jsonl"), "g5").unwrap();
+        fs::write(retry_dir.join("w.jsonl.1"), "g4").unwrap();
+        // .2 is missing (simulating a failed .1 -> .2 rename after .3->.4 and .2->.3 succeeded)
+        fs::write(retry_dir.join("w.jsonl.3"), "g3").unwrap();
+        fs::write(retry_dir.join("w.jsonl.4"), "g2").unwrap();
+        roll_files(&retry_dir, "w.jsonl", 4).unwrap();
+        assert_eq!(fs::read_to_string(retry_dir.join("w.jsonl.1")).unwrap(), "g5");
+        assert_eq!(fs::read_to_string(retry_dir.join("w.jsonl.2")).unwrap(), "g4");
+        assert_eq!(fs::read_to_string(retry_dir.join("w.jsonl.3")).unwrap(), "g3");
+        assert_eq!(fs::read_to_string(retry_dir.join("w.jsonl.4")).unwrap(), "g2");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

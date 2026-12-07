@@ -59,11 +59,24 @@ impl MembusTarget {
     /// The complete HTTP/1.1 request writing `value` under `key`. Keys from [`Alert::key`] contain
     /// only ASCII alphanumerics and `-`, so the path needs no escaping; other keys are refused.
     pub fn request(&self, key: &str, value: &str) -> Option<String> {
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
+        self.request_with_idempotency(key, key, value)
+    }
+
+    /// Complete HTTP/1.1 request writing `value` under `key` with an explicit
+    /// `X-Membus-Idempotency-Key` (allowing mutable heads such as orphan-scan re-scans to bind
+    /// idempotency to the payload digest instead of failing with `409 idempotency_conflict`).
+    pub fn request_with_idempotency(
+        &self,
+        key: &str,
+        idempotency_key: &str,
+        value: &str,
+    ) -> Option<String> {
+        let valid_token = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if !valid_token(key) || !valid_token(idempotency_key) {
             return None;
         }
         let body = format!(
@@ -71,7 +84,7 @@ impl MembusTarget {
             js(value)
         );
         Some(format!(
-            "PUT /v2/kv/{}/{key} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Membus-Idempotency-Key: {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "PUT /v2/kv/{}/{key} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Membus-Idempotency-Key: {idempotency_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.namespace,
             self.host,
             body.len()
@@ -106,7 +119,7 @@ pub struct MembusCounts {
 
 /// The non-blocking alert forwarder.
 pub struct MembusSink {
-    queue: SyncSender<(String, String)>,
+    queue: SyncSender<(String, String, String)>,
     counts: Arc<MembusCounts>,
     worker: std::thread::JoinHandle<()>,
 }
@@ -132,9 +145,25 @@ impl MembusSink {
 
     /// Queues any keyed record line without waiting. Returns false when the copy was dropped.
     pub fn offer_record(&self, key: String, value: String) -> bool {
-        match self.queue.try_send((key, value)) {
+        let idempotency_key = key.clone();
+        match self.queue.try_send((key, idempotency_key, value)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Blocking enqueue for one-shot commands (such as `orphan-scan`) so reports with more than
+    /// `QUEUE` records do not drop excess items; binds `X-Membus-Idempotency-Key` to the payload
+    /// digest so re-scans of a stable key with an updated body succeed instead of returning 409.
+    pub fn send_record_versioned(&self, key: String, value: String) -> bool {
+        let digest = crate::process_starts::sha256_hex(value.as_bytes());
+        let idempotency_key = format!("{key}-{}", &digest[..16]);
+        match self.queue.send((key, idempotency_key, value)) {
+            Ok(()) => true,
+            Err(_) => {
                 self.counts.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -167,10 +196,14 @@ impl MembusSink {
     }
 }
 
-fn forward(target: &MembusTarget, pending: &Receiver<(String, String)>, counts: &MembusCounts) {
-    for (key, value) in pending {
+fn forward(
+    target: &MembusTarget,
+    pending: &Receiver<(String, String, String)>,
+    counts: &MembusCounts,
+) {
+    for (key, idempotency_key, value) in pending {
         let ok = target
-            .request(&key, &value)
+            .request_with_idempotency(&key, &idempotency_key, &value)
             .is_some_and(|request| target.put(&request).is_ok_and(|s| (200..300).contains(&s)));
         let counter = if ok {
             &counts.delivered
