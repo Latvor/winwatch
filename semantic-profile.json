@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "python-parser", "globs": ["src/process_starts/python.rs"] },
+    { "name": "python-tokenizer", "globs": ["src/process_starts/python/tokenizer.rs"] }
+  ],
+  "allowed_edges": [
+    { "from": "python-parser", "to": "python-tokenizer" }
+  ],
+  "forbidden_bypasses": [
+    { "from": "python-tokenizer", "to": "python-parser" }
+  ],
+  "budgets": {
+    "max_hotspot_score": 400.0,
+    "max_prod_fn_loc": 200,
+    "max_blanket_suppressions": 0,
+    "max_scc_count": 0,
+    "max_bypass_count": 0,
+    "max_smeared_write_count": 0,
+    "max_phantom_coupling_count": 28
+  }
+}

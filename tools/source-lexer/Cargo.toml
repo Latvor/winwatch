@@ -1,0 +1,11 @@
+[package]
+name = "winwatch-source-lexer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "winwatch-source-lexer"
+path = "../../src/bin/winwatch-source-lexer.rs"
+
+[workspace]

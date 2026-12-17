@@ -1,0 +1,24 @@
+name: process-starts
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+jobs:
+  process-starts:
+    if: ${{ github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Build and test Rust process-start and procfs tools
+        run: |
+          cargo test --locked --offline --lib --tests --bin winwatch-source-lexer --bin winwatch-process-starts --bin winwatch-procfs-census
+          cargo test --locked --offline --manifest-path tools/source-lexer/Cargo.toml --lib
+      - name: Audit background launch paths
+        run: cargo run --locked --offline --bin winwatch-process-starts -- --audit-background
+      - name: Inspect every changed Python and Rust file
+        run: cargo run --locked --offline --bin winwatch-process-starts -- --event

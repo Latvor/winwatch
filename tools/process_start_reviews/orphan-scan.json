@@ -1,0 +1,80 @@
+[
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 31,
+    "kind": "Rust Command::new",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "Cargo supplies the built Winwatch binary path to this Windows integration test. The direct command sets CREATE_NO_WINDOW before output collection.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  },
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 35,
+    "kind": "Rust output",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "The Windows test collects the selected Winwatch binary with CREATE_NO_WINDOW and points WINWATCH_HOME at its own temporary fixture.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  },
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 122,
+    "kind": "Rust Command::new",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "The live orphan fixture starts the system command interpreter by name with CREATE_NO_WINDOW and null standard handles. Its `start /b` child shares that windowless console, so no console window is created.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  },
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 128,
+    "kind": "Rust spawn",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "The fixture shell is spawned with CREATE_NO_WINDOW set on its constructor and is waited for before the scan.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  },
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 160,
+    "kind": "Rust Command::new",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "Cleanup stops the test's own orphaned fixture child by the PID the scan reported under the fixture shell, using the system task utility with CREATE_NO_WINDOW and null standard handles.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  },
+  {
+    "path": "tests/orphan_scan.rs",
+    "line": 166,
+    "kind": "Rust status",
+    "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524",
+    "reason": "The cleanup command runs to completion with CREATE_NO_WINDOW set on its constructor; its result is ignored because the fixture child also ends on its own.",
+    "evidence": [
+      {
+        "path": "tests/orphan_scan.rs",
+        "sha256": "d6449072737807a10068de76171d9605fc542b825e5bbdb4350bb5d83b692524"
+      }
+    ]
+  }
+]
