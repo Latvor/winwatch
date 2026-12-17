@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn redact_masks_secrets_and_keeps_the_rest() {
-        assert_eq!(redact("git.exe -C D:/x status"), "git.exe -C D:/x status");
+        assert_eq!(redact("git.exe -C repo status"), "git.exe -C repo status");
         assert_eq!(
             redact("tool --token abc123 next"),
             "tool --token [redacted] next"

@@ -926,7 +926,7 @@ mod tests {
                 start: 5,
                 exit: Some(0),
                 ppid: Some(3),
-                path: Some("C:\\Windows\\System32\\tar.exe".into()),
+                path: Some("tools\\bin\\tar.exe".into()),
                 cmdline: Some("tar -xf a".into()),
                 ..Info::default()
             },
