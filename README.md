@@ -80,12 +80,15 @@ their heartbeat alone.
 older files kept). The rules are deterministic and read only the recorded window row, so a row always yields
 the same alert line. They use no model, clock or network lookup.
 
-- A process matches when its image basename (without `.exe`, case-insensitive) is `eval-launcher`, `fleet`,
-  `lineup`, `membus` or `pythonw`; when any argument's basename is `quota.py`; when it is `pwsh`/`powershell`
+- A process matches when its image basename (without `.exe`, case-insensitive) is `pythonw` or a name the
+  operator configured; when any argument's basename is `quota.py`; when it is `pwsh`/`powershell`
   with `-NonInteractive` (or a prefix from `-non`) or `-WindowStyle Hidden` (`-w`); or when it is the Task
   Scheduler host (`taskeng`, or `svchost` with `-s Schedule`). `--alert-background NAME` (repeatable) adds an
   executable basename, a `NAME*` prefix, or a script basename ending in `.py`, `.pyw`, `.ps1`, `.cmd`, `.bat`,
-  `.js` or `.mjs`.
+  `.js` or `.mjs`. `--alert-background-file FILE` (repeatable) reads the same names from a UTF-8 text file,
+  one per line, with blank lines and `#` comments ignored. For example, a file containing
+  `build-runner`, `job-queue-*` and `nightly.ps1` makes `build-runner.exe`, any `job-queue-` prefixed
+  executable and any `nightly.ps1` argument count as background work. No other executable names are built in.
 - A classic console window (`ConsoleWindowClass`) is checked through its owner (depth 0) and the owner's
   recorded chain (depth 1 = parent). Every match is listed nearest first.
 - `--alert-terminal-candidates` also checks Windows Terminal windows. Each console client whose host was born
@@ -104,7 +107,7 @@ the same alert line. They use no model, clock or network lookup.
   or Membus is unavailable, the forwarded copy is dropped and the local alert log still has the alert. Remote, TLS and
   credentialed URLs are refused because the sink sends no authorization.
 
-`winwatch alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates]` replays
+`winwatch alert-scan --input FILE [--alert-background NAME ...] [--alert-background-file FILE] [--alert-terminal-candidates]` replays
 retained window records, such as `windows.jsonl`. It prints alert lines to stdout and exits 0 when there are
 none, 3 when there are alerts, 1 when the file cannot be read and 2 for bad options. Malformed lines are
 counted and skipped.

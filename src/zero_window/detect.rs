@@ -8,9 +8,9 @@ use crate::record::{TICKS_PER_SEC, UNIX_EPOCH_TICKS, iso, js, js_opt};
 pub const VISIBLE_CONSOLE_CLASS: &str = "ConsoleWindowClass";
 pub const TERMINAL_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 
-/// Background executables, by basename without `.exe`, matched case-insensitively.
-pub const DEFAULT_BACKGROUND_IMAGES: [&str; 5] =
-    ["eval-launcher", "fleet", "lineup", "membus", "pythonw"];
+/// Built-in background executables, by basename without `.exe`, matched case-insensitively.
+/// Operators add their own through `--alert-background` or `--alert-background-file`.
+pub const DEFAULT_BACKGROUND_IMAGES: [&str; 1] = ["pythonw"];
 /// Background scripts, matched against the basename of any command-line argument.
 pub const DEFAULT_BACKGROUND_SCRIPTS: [&str; 1] = ["quota.py"];
 const SCRIPT_SUFFIXES: [&str; 7] = [".py", ".pyw", ".ps1", ".cmd", ".bat", ".js", ".mjs"];
@@ -126,6 +126,17 @@ impl Detector {
     /// Enables per-candidate alerts for terminal windows (Windows Terminal as the default terminal).
     pub fn set_terminal_candidates(&mut self, enabled: bool) {
         self.terminal_candidates = enabled;
+    }
+
+    /// Adds every marker named in `text`: one per line, blank lines and `#` comments ignored.
+    pub fn add_names(&mut self, text: &str) -> Result<(), String> {
+        for line in text.lines() {
+            let name = line.trim();
+            if !name.is_empty() && !name.starts_with('#') {
+                self.add(name)?;
+            }
+        }
+        Ok(())
     }
 
     /// Adds a background marker: a script basename (`.py`, `.ps1`, ...) or an executable basename,

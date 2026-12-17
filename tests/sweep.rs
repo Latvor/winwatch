@@ -409,7 +409,7 @@ fn fifty_wrapper_trees_share_generation_checked_console_and_window_metrics() {
     let fixture = Fixture::new(true);
     let token = fixture.start();
     let images = [
-        "eval-launcher.exe",
+        "build-runner.exe",
         "python.exe",
         "uv.exe",
         "node.exe",
@@ -452,7 +452,7 @@ fn fifty_wrapper_trees_share_generation_checked_console_and_window_metrics() {
     }
     // A recycled parent generation cannot manufacture a shorter or longer path.
     let leaf = named_process(7001, 1000, CLIENT, "python.exe");
-    let reused = named_process(1000, 0, ROOT + 1, "eval-launcher.exe");
+    let reused = named_process(1000, 0, ROOT + 1, "build-runner.exe");
     consoles.push_str(&spawn(&process(7002, 7001, HOST), &leaf, &reused));
     windows.push_str(&owner_window(&leaf, &reused));
     windows.push_str(&window()); // Unknown owner identity.
@@ -526,7 +526,7 @@ fn fifty_wrapper_trees_share_generation_checked_console_and_window_metrics() {
 fn window_attribution_uses_the_nearest_root_without_reading_console_records() {
     let fixture = Fixture::new(false);
     let token = fixture.start();
-    let root = named_process(10, 0, ROOT, "eval-launcher.exe");
+    let root = named_process(10, 0, ROOT, "build-runner.exe");
     let owner = named_process(20, 10, CLIENT, "python.exe");
     fixture.append("windows.jsonl", &owner_window(&owner, &root));
     fixture.append("consoles.jsonl", "unrelated malformed record");
@@ -692,7 +692,7 @@ fn a_duplicate_generation_after_the_first_root_page_is_refused() {
 fn inconsistent_parent_links_and_repeated_pids_are_not_attributed() {
     let fixture = Fixture::new(true);
     let token = fixture.start();
-    let root = named_process(10, 0, ROOT, "eval-launcher.exe");
+    let root = named_process(10, 0, ROOT, "build-runner.exe");
     let leaf = named_process(20, 30, CLIENT, "codex.exe");
     let middle = named_process(30, 20, ROOT, "node.exe");
     let repeated = named_process(20, 10, ROOT, "uv.exe");

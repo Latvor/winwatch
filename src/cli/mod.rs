@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-terminal-candidates] | orphan-scan [--input FILE | --settle-ms N [--record FILE]] [--launcher NAME ...] [--history FILE ...] [--membus http://127.0.0.1:PORT --membus-namespace NS] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]\n       winwatch run --shadow SLOT | handoff-stop --since CHECKPOINT | run --resume-handoff SEALED_CHECKPOINT";
+pub const USAGE: &str = "usage: winwatch run [--poll-ms N] [--consoles] [--alerts [--alert-background NAME ...] [--alert-background-file FILE] [--alert-terminal-candidates] [--membus http://127.0.0.1:PORT --membus-namespace NS]] | alert-scan --input FILE [--alert-background NAME ...] [--alert-background-file FILE] [--alert-terminal-candidates] | orphan-scan [--input FILE | --settle-ms N [--record FILE]] [--launcher NAME ...] [--history FILE ...] [--membus http://127.0.0.1:PORT --membus-namespace NS] | recent [--minutes N] [--consoles] [--project] | status | processes --image NAME [--json | --project]\n       winwatch sweep-start | assert-zero --since CHECKPOINT | console-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...] | window-attribution --since CHECKPOINT --agent ID=PID:FILETIME [--agent ...]\n       winwatch run --shadow SLOT | handoff-stop --since CHECKPOINT | run --resume-handoff SEALED_CHECKPOINT";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -173,6 +173,10 @@ impl AlertFlags {
                 self.detector.add(&value(arg)?)?;
                 self.refinements += 1;
             }
+            "--alert-background-file" => {
+                add_background_file(&mut self.detector, &value(arg)?)?;
+                self.refinements += 1;
+            }
             "--membus" if self.membus.is_none() => {
                 self.membus = Some(value(arg)?);
                 self.refinements += 1;
@@ -205,6 +209,15 @@ impl AlertFlags {
     }
 }
 
+/// Reads background marker names from an operator file (one per line, `#` comments).
+fn add_background_file(detector: &mut Detector, path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read background marker file {path}: {e}"))?;
+    detector
+        .add_names(&text)
+        .map_err(|e| format!("{e} (in {path})"))
+}
+
 fn parse_alert_scan(args: &[String]) -> Result<Action, String> {
     let mut input = None;
     let mut detector = Detector::default();
@@ -222,6 +235,7 @@ fn parse_alert_scan(args: &[String]) -> Result<Action, String> {
         match arg.as_str() {
             "--input" if input.is_none() => input = Some(PathBuf::from(value)),
             "--alert-background" => detector.add(value)?,
+            "--alert-background-file" => add_background_file(&mut detector, value)?,
             _ => return Err(format!("unexpected or repeated option: {arg}")),
         }
     }
@@ -459,6 +473,68 @@ mod tests {
                 alerts: None
             })
         );
+    }
+
+    #[test]
+    fn background_marker_files_extend_the_detector_and_bad_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("winwatch-markers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("markers.txt");
+        std::fs::write(
+            &good,
+            "# operator markers
+worker-a
+
+  nightly.ps1
+batch-*
+",
+        )
+        .unwrap();
+        let bad = dir.join("bad.txt");
+        std::fs::write(
+            &bad,
+            "ok-name
+a*b
+",
+        )
+        .unwrap();
+        let good = good.to_str().unwrap();
+        let bad = bad.to_str().unwrap();
+        let mut expected = Detector::default();
+        for name in ["worker-a", "nightly.ps1", "batch-*"] {
+            expected.add(name).unwrap();
+        }
+        let Ok(Action::Run {
+            alerts: Some(options),
+            ..
+        }) = parse(&["run", "--alerts", "--alert-background-file", good])
+        else {
+            panic!("a marker file must parse");
+        };
+        assert_eq!(options.detector, expected);
+        let Ok(Action::AlertScan { detector, .. }) = parse(&[
+            "alert-scan",
+            "--input",
+            "w.jsonl",
+            "--alert-background-file",
+            good,
+        ]) else {
+            panic!("alert-scan must accept a marker file");
+        };
+        assert_eq!(detector, expected);
+        assert!(parse(&["run", "--alerts", "--alert-background-file", bad]).is_err());
+        let missing = dir.join("missing.txt");
+        assert!(
+            parse(&[
+                "run",
+                "--alerts",
+                "--alert-background-file",
+                missing.to_str().unwrap()
+            ])
+            .is_err()
+        );
+        assert!(parse(&["run", "--alert-background-file", good]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

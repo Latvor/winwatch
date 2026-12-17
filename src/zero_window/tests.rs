@@ -58,8 +58,24 @@ fn explorer(pid: u32) -> String {
     proc_row(pid, 4000, "explorer.exe", Some("explorer.exe"))
 }
 
+/// The detector an operator configures: the built-in markers plus these neutral names.
+fn operator_detector() -> Detector {
+    let mut detector = Detector::default();
+    detector
+        .add_names(
+            "build-runner
+# comment
+  job-queue 
+batch-worker
+service-host
+",
+        )
+        .unwrap();
+    detector
+}
+
 fn alerts(line: &str) -> Vec<Alert> {
-    alerts_for_line(&Detector::default(), line)
+    alerts_for_line(&operator_detector(), line)
 }
 
 fn markers(alert: &Alert) -> Vec<(usize, Marker)> {
@@ -75,8 +91,8 @@ fn console_window_under_a_background_parent_alerts_at_its_depth() {
             proc_row(
                 200,
                 100,
-                "lineup.exe",
-                Some("lineup run --uses cpu=8 -- build"),
+                "batch-worker.exe",
+                Some("batch-worker run --uses cpu=8 -- build"),
             ),
             explorer(100),
         ],
@@ -91,24 +107,28 @@ fn console_window_under_a_background_parent_alerts_at_its_depth() {
         alert.parent_chain.iter().map(|p| p.pid).collect::<Vec<_>>(),
         [200, 100]
     );
-    assert_eq!(markers(alert), [(1, Marker::Image("lineup".into()))]);
+    assert_eq!(markers(alert), [(1, Marker::Image("batch-worker".into()))]);
     assert_eq!(alert.at(), AT);
 }
 
 #[test]
-fn every_default_marker_is_found_through_the_ancestor_chain() {
+fn every_configured_marker_is_found_through_the_ancestor_chain() {
     let cases: [(&str, Option<&str>, Marker); 7] = [
         (
-            "eval-launcher.exe",
+            "build-runner.exe",
             None,
-            Marker::Image("eval-launcher".into()),
+            Marker::Image("build-runner".into()),
         ),
-        ("FLEET.EXE", None, Marker::Image("fleet".into())),
-        ("lineup.exe", None, Marker::Image("lineup".into())),
+        ("JOB-QUEUE.EXE", None, Marker::Image("job-queue".into())),
         (
-            "membus.exe",
-            Some("membus serve"),
-            Marker::Image("membus".into()),
+            "batch-worker.exe",
+            None,
+            Marker::Image("batch-worker".into()),
+        ),
+        (
+            "service-host.exe",
+            Some("service-host serve"),
+            Marker::Image("service-host".into()),
         ),
         (
             "pythonw.exe",
@@ -218,14 +238,19 @@ fn interactive_and_unrelated_windows_do_not_alert() {
         ),
         proc_row(50, 40, "cmd.exe", Some("cmd.exe")),
         // Substrings, paths and arguments that merely mention a marker are not that marker.
-        proc_row(50, 40, "fleetwood.exe", Some("fleetwood.exe")),
-        proc_row(50, 40, "lineup-viewer.exe", Some("lineup-viewer.exe")),
+        proc_row(50, 40, "job-queuewood.exe", Some("job-queuewood.exe")),
+        proc_row(
+            50,
+            40,
+            "batch-worker-viewer.exe",
+            Some("batch-worker-viewer.exe"),
+        ),
         proc_row(50, 40, "python.exe", Some("python.exe quota.py.bak")),
         proc_row(
             50,
             40,
             "notepad.exe",
-            Some("notepad.exe notes\\lineup\\membus.txt"),
+            Some("notepad.exe notes\\batch-worker\\service-host.txt"),
         ),
         proc_row(
             50,
@@ -238,7 +263,7 @@ fn interactive_and_unrelated_windows_do_not_alert() {
         let line = window_row(VISIBLE_CONSOLE_CLASS, owner, &[explorer(40)], &[]);
         assert!(alerts(&line).is_empty(), "{owner}");
     }
-    let background_chain = [proc_row(40, 30, "lineup.exe", None), explorer(30)];
+    let background_chain = [proc_row(40, 30, "batch-worker.exe", None), explorer(30)];
     for class in ["Chrome_WidgetWin_1", "PseudoConsoleWindow", "#32770"] {
         let line = window_row(
             class,
@@ -288,13 +313,13 @@ fn terminal_handoff_candidates_are_opt_in_bounded_and_counted() {
             console_candidate(
                 &host(66, 5_000),
                 &proc_row(65, 64, "cmd.exe", None),
-                &[proc_row(64, 60, "fleet.exe", None)],
+                &[proc_row(64, 60, "job-queue.exe", None)],
             ),
             console_candidate(
                 &host(81, 120),
                 &proc_row(80, 79, "cmd.exe", Some("cmd /c step")),
                 &[
-                    proc_row(79, 60, "eval-launcher.exe", Some("eval-launcher --suite a")),
+                    proc_row(79, 60, "build-runner.exe", Some("build-runner --suite a")),
                     explorer(60),
                 ],
             ),
@@ -307,7 +332,7 @@ fn terminal_handoff_candidates_are_opt_in_bounded_and_counted() {
             console_candidate(
                 &unknown(101),
                 &proc_row(100, 99, "cmd.exe", None),
-                &[proc_row(99, 60, "lineup.exe", None)],
+                &[proc_row(99, 60, "batch-worker.exe", None)],
             ),
         ],
     );
@@ -315,7 +340,7 @@ fn terminal_handoff_candidates_are_opt_in_bounded_and_counted() {
         alerts(&line).is_empty(),
         "terminal candidates are off by default"
     );
-    let mut detector = Detector::default();
+    let mut detector = operator_detector();
     detector.set_terminal_candidates(true);
     let found = alerts_for_line(&detector, &line);
     assert_eq!(found.len(), 1);
@@ -323,7 +348,7 @@ fn terminal_handoff_candidates_are_opt_in_bounded_and_counted() {
     assert_eq!(alert.evidence, Evidence::TerminalCandidate(2));
     assert_eq!(alert.process.pid, 80);
     assert_eq!(alert.host.as_ref().map(|h| h.pid), Some(81));
-    assert_eq!(markers(alert), [(1, Marker::Image("eval-launcher".into()))]);
+    assert_eq!(markers(alert), [(1, Marker::Image("build-runner".into()))]);
     let out = alert.ndjson();
     assert!(
         out.contains(r#""evidence":"terminal-handoff-candidate""#),
@@ -355,9 +380,9 @@ fn alert_records_scrub_secrets_and_omit_paths_and_titles() {
             proc_row(
                 200,
                 100,
-                "fleet.exe",
+                "job-queue.exe",
                 Some(
-                    "fleet.exe -H \"Authorization: Bearer abc.def\" --api-key=k-999 sk-abcdefghijklmnopqrstuvwx",
+                    "job-queue.exe -H \"Authorization: Bearer abc.def\" --api-key=k-999 sk-abcdefghijklmnopqrstuvwx",
                 ),
             ),
             proc_row(
@@ -397,7 +422,7 @@ fn alert_records_scrub_secrets_and_omit_paths_and_titles() {
     assert_eq!(
         markers(&found[0]),
         [
-            (1, Marker::Image("fleet".into())),
+            (1, Marker::Image("job-queue".into())),
             (2, Marker::HeadlessShell)
         ]
     );
@@ -409,7 +434,7 @@ fn alert_line_is_exact_and_deterministic() {
         VISIBLE_CONSOLE_CLASS,
         &proc_row(300, 200, "cmd.exe", Some("cmd.exe /c x --password p")),
         &[
-            proc_row(200, 100, "membus.exe", Some("membus serve")),
+            proc_row(200, 100, "service-host.exe", Some("service-host serve")),
             unknown(100),
         ],
         &[],
@@ -423,8 +448,8 @@ fn alert_line_is_exact_and_deterministic() {
         r#""window":{"hwnd":"0x1a2b","class":"ConsoleWindowClass"},"process_name":"cmd.exe","#,
         r#""process":{"pid":300,"start":"134000000000000300","image":"cmd.exe","cmdline":"cmd.exe /c x --password [redacted]"},"#,
         r#""console_host":null,"handoff_candidates":null,"#,
-        r#""parent_chain":[{"pid":200,"start":"134000000000000200","image":"membus.exe","cmdline":"membus serve"},{"pid":100,"unknown":true}],"#,
-        r#""matches":[{"depth":1,"pid":200,"image":"membus.exe","marker":"image:membus"}],"#,
+        r#""parent_chain":[{"pid":200,"start":"134000000000000200","image":"service-host.exe","cmdline":"service-host serve"},{"pid":100,"unknown":true}],"#,
+        r#""matches":[{"depth":1,"pid":200,"image":"service-host.exe","marker":"image:service-host"}],"#,
         r#""creation_flags":"unknown","launch_site_review_required":true}"#
     );
     assert_eq!(first[0].ndjson(), expected);
@@ -438,7 +463,7 @@ fn alert_line_is_exact_and_deterministic() {
 #[test]
 fn configured_markers_extend_the_defaults() {
     let mut detector = Detector::default();
-    detector.add("fleet-*").unwrap();
+    detector.add("job-queue-*").unwrap();
     detector.add("Nightly.PS1").unwrap();
     detector.add("worker.exe").unwrap();
     for bad in ["", "*", "a*b", "../x", "a\\x", "a:x", &"x".repeat(65)] {
@@ -451,8 +476,8 @@ fn configured_markers_extend_the_defaults() {
         cmdline: Some(cmdline.into()),
     };
     assert_eq!(
-        detector.classify(&lineage("fleet-manager.exe", "")),
-        Some(Marker::Image("fleet-*".into()))
+        detector.classify(&lineage("job-queue-manager.exe", "")),
+        Some(Marker::Image("job-queue-*".into()))
     );
     assert_eq!(
         detector.classify(&lineage("pwsh.exe", "pwsh -File t\\nightly.ps1")),
@@ -463,7 +488,7 @@ fn configured_markers_extend_the_defaults() {
         Some(Marker::Image("worker".into()))
     );
     assert_eq!(
-        Detector::default().classify(&lineage("fleet-manager.exe", "")),
+        Detector::default().classify(&lineage("job-queue-manager.exe", "")),
         None
     );
 }
@@ -474,7 +499,7 @@ fn replay_counts_lines_malformed_records_and_alerts_in_order() {
         window_row(
             VISIBLE_CONSOLE_CLASS,
             &proc_row(pid, 10, "cmd.exe", None),
-            &[proc_row(10, 1, "lineup.exe", None)],
+            &[proc_row(10, 1, "batch-worker.exe", None)],
             &[],
         )
     };
@@ -486,7 +511,7 @@ fn replay_counts_lines_malformed_records_and_alerts_in_order() {
     );
     let input = format!("{}\n\n{quiet}\n{{broken\n{}\r\n", hit(11), hit(12));
     let mut seen = Vec::new();
-    let counts = scan(&Detector::default(), input.as_bytes(), |a| {
+    let counts = scan(&operator_detector(), input.as_bytes(), |a| {
         seen.push(a.process.pid)
     })
     .unwrap();
@@ -557,7 +582,7 @@ fn sample_alert() -> Alert {
     let line = window_row(
         VISIBLE_CONSOLE_CLASS,
         &proc_row(300, 200, "cmd.exe", Some("cmd --token zzz")),
-        &[proc_row(200, 100, "lineup.exe", None)],
+        &[proc_row(200, 100, "batch-worker.exe", None)],
         &[],
     );
     alerts(&line).remove(0)
