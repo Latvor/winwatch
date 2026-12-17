@@ -1,8 +1,8 @@
 //! A bounded, owned window encounter. It does not start or modify a recorder.
-use lineup_contract::{
-    evidence_hash::Sha256,
-    json::{self, J},
-};
+mod evidence_hash;
+mod json;
+use evidence_hash::Sha256;
+use json::J;
 use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
@@ -17,7 +17,7 @@ use winwatch::{
     record::{TICKS_PER_SEC, iso},
 };
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_LINES: usize = 4096;

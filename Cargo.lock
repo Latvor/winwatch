@@ -3,15 +3,9 @@
 version = 4
 
 [[package]]
-name = "lineup-contract"
-version = "0.1.0"
-source = "git+https://github.com/nestharus/lineup?rev=54f409f2fb44f953c84d5c19866bce1c3c15f81f#54f409f2fb44f953c84d5c19866bce1c3c15f81f"
-
-[[package]]
 name = "winwatch"
 version = "0.1.0"
 dependencies = [
- "lineup-contract",
  "winwatch-source-lexer",
 ]
 

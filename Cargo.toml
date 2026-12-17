@@ -8,8 +8,5 @@ description = "Diagnostic window and console observations with process and ances
 [dependencies]
 winwatch-source-lexer = { path = "tools/source-lexer" }
 
-[dev-dependencies]
-lineup-contract = { git = "https://github.com/nestharus/lineup", rev = "54f409f2fb44f953c84d5c19866bce1c3c15f81f" }
-
 [workspace]
 exclude = ["tools/source-lexer"]

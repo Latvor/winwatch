@@ -241,9 +241,9 @@ A process entry is `{pid, ppid, start, image, path, cmdline, alive}`, where `sta
 
 ## Build and check
 
-The recorder has no external Rust dependencies. The qualification example uses the
-published `lineup-contract` JSON and SHA-256 APIs as a pinned development dependency;
-it does not copy them or add them to the installed recorder.
+The recorder has no external Rust dependencies. The qualification example carries its own
+small JSON and SHA-256 modules under `examples/capture_witness/`; they are not part of
+the installed recorder.
 
 ```
 cargo build --offline --release
@@ -357,7 +357,7 @@ adoption comparison used the same four row fields across all five projects.
 | Pushscreen | Map `MalformedRust` into the existing scanner failure path before applying review policy. |
 | Winwatch | Call version 2 where incomplete input must be distinguishable from an empty scan. The existing CI and compatibility entry points use version 1. |
 
-Run `semantic-profiler check . --window 90 --require-profile --base semantic-baseline.json`
+Run `semantic-profiler check . --window 90 --require-profile`
 from the repository root. The hotspot ceiling of 400 allows some history-driven variation
 after the Python tokenizer extraction while catching a return to the original 471.30 score.
 The 200-line function ceiling gives the 192-line tokenizer eight lines of headroom.
@@ -387,14 +387,10 @@ and require no resident watcher.
 
 ## Source lineage
 
-The crate was extracted with Git subtree history from the private `nestharus/machine-tools` repository, where its
-introduction is `9901743e6f9e858bf26e7b6902d7cd095233c945` and the unchanged source was retained at
-`e679c869649c5f9447b57bad5d171893cb4d3ff1`. The derived subtree commit is
-`e1287387e54990791f823cf936a89fa8e2adbcc5`; subtree extraction changes commit identities while retaining the selected
-source tree, authorship and commit message. Original repository history remains intact.
+The crate was extracted with Git subtree history from a private repository. Subtree extraction changes commit
+identities while retaining the selected source tree, authorship and commit message.
 
-The command launchers originated in machine-tools revisions `39d2be179b041513bef442d2883f9d65a2473488` and
-`41eef9fe068db605ed71e73d3f692247ee56a9e6`. Their package location is adapted here; the recorder's Rust implementation,
+The command launchers originated in the same private repository. Their package location is adapted here; the recorder's Rust implementation,
 manifests and original embedded test fixtures are reused without a behavior rewrite. The retained process-table test additionally checks that supplied command-line data reaches both discovered and stored records.
 
 Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-winwatch`).
