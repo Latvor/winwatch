@@ -300,14 +300,14 @@ row. Existing callback, enumeration, identity and append-loss limits remain.
 
 ## Source and installed callers
 
-This repository owns the winwatch recorder, its retained tests, build and package launchers. Fleet-manager owns the
+This repository owns the winwatch recorder, its retained tests, build and package launchers. The operator's task manager owns the
 managed window-watch task, resident supervision and service-health configuration. Moving source does not reconfigure
 that task or replace a running resident.
 
 Build from the repository root with the commands above. A release package contains the release-built `winwatch.exe`
 and the `winwatch` and `winwatch.cmd` launchers from this repository in one directory. Both launchers invoke that
 package executable directly, forward arguments and preserve its exit status. They do not build source or choose a
-machine-tools fallback. Install the package or point the existing command entrypoints and managed task at its
+fallback. Install the package or point the existing command entrypoints and managed task at its
 immutable release location through their owning operator. The existing commands and `WINWATCH_HOME` record format
 remain unchanged. Preserve the previous release and running resident until the operator performs its qualified swap.
 
@@ -346,18 +346,12 @@ through distinct variants. Error message text is diagnostic.
 Existing version 1 callers can continue using their current entry point. An
 in-place change to version 1 would alter its results for some malformed input.
 The opt-in version 2 entry point keeps existing clients compatible and lets
-callers migrate their error handling when they adopt the new contract. The
-adoption comparison used the same four row fields across all five projects.
+callers migrate their error handling when they adopt the new contract. Callers
+that need incomplete input to be distinguishable from an empty scan should call version 2 and map `MalformedRust`
+into their existing source-unavailable or scanner-failure handling. Callers that swap scanners should keep their own
+diagnostic policy; diagnostic wording can differ between scanners.
 
-| Receiver fixtures | Version 2 adoption guidance |
-| --- | --- |
-| Cognition Workflows | Map `MalformedRust` into the workflow's existing source-unavailable handling. |
-| Lineup | Map `MalformedRust` into the CI scanner's existing source-unavailable handling. |
-| Metrics | Preserve the caller's diagnostic policy when swapping scanners. The prior comparison found diagnostic wording differences on the Metrics Python fixture. |
-| Pushscreen | Map `MalformedRust` into the existing scanner failure path before applying review policy. |
-| Winwatch | Call version 2 where incomplete input must be distinguishable from an empty scan. The existing CI and compatibility entry points use version 1. |
-
-Run `semantic-profiler check . --window 90 --require-profile`
+Run the semantic profiler's `check` command with `--window 90 --require-profile`
 from the repository root. The hotspot ceiling of 400 allows some history-driven variation
 after the Python tokenizer extraction while catching a return to the original 471.30 score.
 The 200-line function ceiling gives the 192-line tokenizer eight lines of headroom.
