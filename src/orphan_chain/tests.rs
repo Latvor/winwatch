@@ -466,6 +466,41 @@ fn launcher_names_are_validated() {
 }
 
 #[test]
+fn recorded_snapshot_history_proves_launcher_liveness_through_the_census() {
+    let launcher = p(800, 4, T0, "sh.exe", "");
+    let worker = p(900, 800, T0 + SEC, "worker.exe", "");
+    let at = T0 + 2 * SEC;
+    let line = snap(at, &[launcher.clone(), worker.clone()], &[]).ndjson();
+    let mut history = History::default();
+    history.add_line(&line);
+    let report = detect(&Rules::default(), &two(&[worker], &[]), &history).unwrap();
+    assert_eq!(report.alerts.len(), 1);
+    assert_eq!(
+        report.alerts[0].matches,
+        vec![(1, Rule::ExitedLauncher("sh".into()))]
+    );
+    assert_eq!(history.parent_of(800, at), Some(&launcher));
+    assert!(history.parent_of(800, at + 1).is_none());
+}
+
+#[test]
+fn snapshot_ticks_only_supply_missing_process_observation_times() {
+    let mut history = History::default();
+    history.add_line(&format!(
+        r#"{{"schema":"{SNAPSHOT_SCHEMA}","at":30,"complete":true,"processes":[
+            {{"pid":1,"ppid":4,"start":10}},
+            {{"pid":2,"ppid":4,"start":10,"at_ticks":19}},
+            {{"pid":3,"ppid":4,"start":10,"alive":false}}
+        ],"windows":[{{"owner":{{"pid":5,"ppid":4,"start":10}}}}]}}"#
+    ));
+    history.add_line(r#"{"at":"30","processes":[{"pid":6,"ppid":4,"start":10}]}"#);
+    assert!(history.parent_of(1, 20).is_some());
+    for pid in [2, 3, 5, 6] {
+        assert!(history.parent_of(pid, 20).is_none(), "pid {pid}");
+    }
+}
+
+#[test]
 fn history_ignores_non_json_and_keeps_the_first_reading() {
     let mut history = History::default();
     history.add_line("not json");

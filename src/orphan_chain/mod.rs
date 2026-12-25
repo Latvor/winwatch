@@ -339,11 +339,7 @@ impl History {
         let Ok(row) = parse_json(line.trim_end_matches(['\r', '\n'])) else {
             return;
         };
-        let seen_at = row
-            .get("at_ticks")
-            .and_then(ticks)
-            .or_else(|| row.get("at").and_then(Json::as_str).and_then(parse_iso_ticks));
-        self.collect(&row, 0, seen_at);
+        self.collect(&row, 0, None);
     }
 
     fn collect(&mut self, value: &Json, depth: usize, seen_at: Option<u64>) {
@@ -367,8 +363,18 @@ impl History {
                         .unwrap_or(true);
                     self.add_with_seen(process, alive.then_some(local_seen).flatten());
                 }
-                for field in fields.values() {
-                    self.collect(field, depth + 1, local_seen);
+                for (key, field) in fields {
+                    // A snapshot's decimal FILETIME dates the process census, not its windows.
+                    let seen = if depth == 0
+                        && key == "processes"
+                        && matches!(field, Json::Array(_))
+                        && value.get("schema").and_then(Json::as_str) == Some(SNAPSHOT_SCHEMA)
+                    {
+                        local_seen.or_else(|| value.get("at").and_then(ticks))
+                    } else {
+                        local_seen
+                    };
+                    self.collect(field, depth + 1, seen);
                 }
             }
             Json::Array(items) => {
