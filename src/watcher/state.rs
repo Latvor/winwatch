@@ -76,22 +76,39 @@ pub(crate) fn remember_console<T>(
     }
 }
 
+/// An HWND can be reused within the repeat interval, even by the same process.
+pub(crate) struct LastShow {
+    pid: u32,
+    class: String,
+    elapsed: Instant,
+}
+
 pub(crate) fn record_show(
-    shown: &mut HashMap<usize, ShowTime>,
+    shown: &mut HashMap<usize, LastShow>,
     window: usize,
+    pid: u32,
+    class: String,
     time: ShowTime,
-    append: impl FnOnce() -> bool,
+    append: impl FnOnce(&str) -> bool,
 ) -> bool {
-    if shown
-        .get(&window)
-        .is_some_and(|w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT)
-    {
+    if shown.get(&window).is_some_and(|last| {
+        last.pid == pid
+            && last.class == class
+            && time.elapsed.saturating_duration_since(last.elapsed) < REPEAT
+    }) {
         return false;
     }
-    if !append() {
+    if !append(&class) {
         return false;
     }
-    shown.insert(window, time);
+    shown.insert(
+        window,
+        LastShow {
+            pid,
+            class,
+            elapsed: time.elapsed,
+        },
+    );
     if shown.len() > MAX_SHOWN_CACHE {
         shown.retain(|_, w| time.elapsed.saturating_duration_since(w.elapsed) < REPEAT);
         if shown.len() > MAX_SHOWN_CACHE {
@@ -246,6 +263,72 @@ mod tests {
     }
 
     #[test]
+    fn reused_handle_allows_a_classic_console_alert_after_a_pseudo_console() {
+        use crate::zero_window::{Detector, alerts_for_line};
+
+        let start = Instant::now();
+        let detector = Detector::default();
+        let mut shown = HashMap::new();
+        let mut alerts = Vec::new();
+        let mut recorded = Vec::new();
+        for (ms, class) in [
+            (0, "PseudoConsoleWindow"),
+            (500, "ConsoleWindowClass"),
+            (600, "ConsoleWindowClass"),
+        ] {
+            let time = ShowTime {
+                wall: ms * TICKS_PER_SEC / 1000,
+                elapsed: start + Duration::from_millis(ms),
+            };
+            record_show(&mut shown, 17, 42, class.into(), time, |class| {
+                let line = format!(
+                    r#"{{"kind":"window","hwnd":"0x11","class":"{class}","owner":{{"pid":42,"image":"pythonw.exe"}}}}"#
+                );
+                recorded.push(class.to_owned());
+                alerts.extend(alerts_for_line(&detector, &line));
+                true
+            });
+        }
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(recorded, ["PseudoConsoleWindow", "ConsoleWindowClass"]);
+        assert_eq!(alerts[0].process.pid, 42);
+    }
+
+    #[test]
+    fn reused_handle_tracks_only_the_last_successfully_recorded_owner() {
+        let start = Instant::now();
+        let mut shown = HashMap::new();
+        let mut show = |pid, ms, written| {
+            let time = ShowTime {
+                wall: ms * TICKS_PER_SEC / 1000,
+                elapsed: start + Duration::from_millis(ms),
+            };
+            record_show(
+                &mut shown,
+                17,
+                pid,
+                "ConsoleWindowClass".into(),
+                time,
+                |_| written,
+            )
+        };
+
+        assert!(show(42, 0, true));
+        assert!(!show(43, 100, false));
+        assert!(
+            !show(42, 200, true),
+            "failed write displaced the prior owner"
+        );
+        assert!(show(43, 300, true), "new owner must be retryable");
+        assert!(show(42, 400, true), "earlier owner reused the handle again");
+        assert!(!show(42, 2399, true));
+        assert!(
+            show(42, 2400, true),
+            "repeat expires at exactly two seconds"
+        );
+    }
+
+    #[test]
     fn repeated_windows_ignore_forward_and_backward_wall_clock_jumps() {
         let start = Instant::now();
         let initial = ShowTime {
@@ -253,30 +336,48 @@ mod tests {
             elapsed: start,
         };
         let mut forward = HashMap::new();
-        assert!(record_show(&mut forward, 1, initial, || true));
+        assert!(record_show(
+            &mut forward,
+            1,
+            42,
+            "App".into(),
+            initial,
+            |_| true
+        ));
         assert!(
             !record_show(
                 &mut forward,
                 1,
+                42,
+                "App".into(),
                 ShowTime {
                     wall: 1000 * TICKS_PER_SEC,
                     elapsed: start + Duration::from_secs(1),
                 },
-                || panic!("suppressed event reached the append")
+                |_| panic!("suppressed event reached the append")
             ),
             "a wall-clock jump must not shorten the repeat interval"
         );
         let mut backward = HashMap::new();
-        assert!(record_show(&mut backward, 2, initial, || true));
+        assert!(record_show(
+            &mut backward,
+            2,
+            42,
+            "App".into(),
+            initial,
+            |_| true
+        ));
         assert!(
             record_show(
                 &mut backward,
                 2,
+                42,
+                "App".into(),
                 ShowTime {
                     wall: 90 * TICKS_PER_SEC,
                     elapsed: start + Duration::from_secs(3),
                 },
-                || true
+                |_| true
             ),
             "a wall-clock rollback must not suppress a later event"
         );
@@ -382,7 +483,7 @@ mod tests {
                 wall: 100 * TICKS_PER_SEC + i as u64,
                 elapsed: base + Duration::from_micros(i as u64),
             };
-            assert!(record_show(&mut shown, i, t, || true));
+            assert!(record_show(&mut shown, i, 42, "App".into(), t, |_| true));
         }
         assert_eq!(shown.len(), MAX_SHOWN_CACHE);
         assert!(

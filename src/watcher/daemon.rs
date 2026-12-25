@@ -7,8 +7,8 @@ use crate::watcher::health::CollectionHealth;
 use crate::watcher::log::{CONSOLE_ROLL_BYTES, Log, recent_from, write_state_atomic};
 use crate::watcher::procs::{Proc, Table, pids, read_process, snapshot_checked, window_owner};
 use crate::watcher::state::{
-    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, NOISE, Polling, ShowTime, TERMINAL_IMAGES,
-    WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
+    CONSOLE_CLASSES, CONSOLE_CMDLINE, Costs, FILL_S, LastShow, NOISE, Polling, ShowTime,
+    TERMINAL_IMAGES, WINDOW_CONSOLES, in_console_lookback, nearest, record_show, remember_console,
 };
 use crate::zero_window::{
     ALERT_GENERATIONS, ALERT_LOG, ALERT_ROLL_BYTES, AlertOptions, Detector, MembusSink,
@@ -26,7 +26,7 @@ struct Shared {
     table: Mutex<Table>,
     /// (observation clocks, host, client); elapsed age bounds retention, recorded time bounds window selection.
     consoles: Mutex<VecDeque<(ShowTime, Proc, Option<Proc>)>>,
-    shown: Mutex<HashMap<usize, ShowTime>>,
+    shown: Mutex<HashMap<usize, LastShow>>,
     log: Mutex<Log>,
     log_consoles: bool,
     alerting: Option<Alerting>,
@@ -236,12 +236,12 @@ unsafe extern "system" fn on_show(
         elapsed: Instant::now(),
     };
     let mut shown = s.shown.lock().unwrap_or_else(|e| e.into_inner());
-    record_show(&mut shown, hwnd as usize, t, || {
+    record_show(&mut shown, hwnd as usize, pid, class, t, |class| {
         record_window(s, hwnd, pid, class, t.wall)
     });
 }
 
-fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> bool {
+fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: &str, t: u64) -> bool {
     let mut rect = Rect::default();
     // SAFETY: plain queries on the window handle.
     let (style, exstyle) = unsafe {
@@ -263,8 +263,7 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> boo
         .as_ref()
         .map(|o| o.image.to_ascii_lowercase())
         .unwrap_or_default();
-    let consoleish =
-        CONSOLE_CLASSES.contains(&class.as_str()) || TERMINAL_IMAGES.contains(&image.as_str());
+    let consoleish = CONSOLE_CLASSES.contains(&class) || TERMINAL_IMAGES.contains(&image.as_str());
     let title = consoleish.then(|| text(hwnd, false));
     let (consoles, omitted) = if consoleish {
         let list = s.consoles.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,7 +300,7 @@ fn record_window(s: &Shared, hwnd: Hwnd, pid: u32, class: String, t: u64) -> boo
         "{{\"kind\":\"window\",\"at\":{},\"hwnd\":\"{:#x}\",\"class\":{},\"title\":{},\"rect\":[{},{},{},{}],\"style\":\"{:#x}\",\"exstyle\":\"{:#x}\",\"owner\":{},\"chain\":[{}],\"consoles\":[{}],\"consoles_omitted\":{}}}",
         js(&iso(t)),
         hwnd as usize,
-        js(&class),
+        js(class),
         js_opt(title.as_deref()),
         rect.left,
         rect.top,

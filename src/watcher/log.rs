@@ -541,7 +541,14 @@ mod tests {
             wall: 0,
             elapsed: Instant::now(),
         };
-        assert!(!record_show(&mut shown, 17, first, || log.write_window("first")));
+        assert!(!record_show(
+            &mut shown,
+            17,
+            42,
+            "App".into(),
+            first,
+            |_| log.write_window("first")
+        ));
         assert_eq!((log.windows, log.errors), (0, 1));
         assert!(shown.is_empty());
         fs::remove_dir(&path).unwrap();
@@ -549,10 +556,22 @@ mod tests {
             elapsed: first.elapsed + Duration::from_millis(1),
             ..first
         };
-        assert!(record_show(&mut shown, 17, repeat, || log.write_window("repeat")));
-        assert!(!record_show(&mut shown, 17, repeat, || panic!(
-            "duplicate append"
-        )));
+        assert!(record_show(
+            &mut shown,
+            17,
+            42,
+            "App".into(),
+            repeat,
+            |_| log.write_window("repeat")
+        ));
+        assert!(!record_show(
+            &mut shown,
+            17,
+            42,
+            "App".into(),
+            repeat,
+            |_| panic!("duplicate append")
+        ));
         assert_eq!((log.windows, log.errors), (1, 1));
         assert_eq!(fs::read_to_string(path).unwrap(), "repeat\n");
     }
