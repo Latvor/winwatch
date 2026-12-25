@@ -349,12 +349,10 @@ fn orphan_scan(scan: &OrphanScan) -> i32 {
             vec![first, orphan_chain::collect()]
         }
     };
-    if let Some(record) = &scan.record
-        && let Err(error) = write_snapshots(record, &snapshots)
-    {
-        eprintln!("winwatch: {}: {error}", record.display());
-        return 1;
-    }
+    finish_orphan_scan(scan, &snapshots)
+}
+
+fn finish_orphan_scan(scan: &OrphanScan, snapshots: &[orphan_chain::Snapshot]) -> i32 {
     let mut history = History::default();
     for path in &scan.history {
         if let Err(error) = read_history(&mut history, path) {
@@ -362,13 +360,20 @@ fn orphan_scan(scan: &OrphanScan) -> i32 {
             return 1;
         }
     }
-    let report = match orphan_chain::detect(&scan.rules, &snapshots, &history) {
+    let report = match orphan_chain::detect(&scan.rules, snapshots, &history) {
         Ok(report) => report,
         Err(error) => {
             eprintln!("winwatch: {error}");
             return 1;
         }
     };
+    // Opening the recording truncates it, so wait until both censuses are usable.
+    if let Some(record) = &scan.record
+        && let Err(error) = write_snapshots(record, snapshots)
+    {
+        eprintln!("winwatch: {}: {error}", record.display());
+        return 1;
+    }
     let sink = scan.membus.clone().map(MembusSink::start);
     for alert in &report.alerts {
         let line = alert.ndjson();
@@ -564,6 +569,49 @@ a*b
             options.membus,
             Some(MembusTarget::parse("http://127.0.0.1:18421", "alerts-ns").unwrap())
         );
+    }
+
+    #[test]
+    fn orphan_recording_requires_a_successful_scan() {
+        let dir = std::env::temp_dir().join(format!("winwatch-orphans-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("snapshots.jsonl");
+        let Ok(Action::OrphanScan(mut scan)) = parse(&["orphan-scan"]) else {
+            panic!("orphan-scan options must parse");
+        };
+        scan.record = Some(path.clone());
+        let snapshot = |at, complete| orphan_chain::Snapshot {
+            at,
+            complete,
+            ..Default::default()
+        };
+        let valid = [snapshot(1, true), snapshot(2, true)];
+        assert_eq!(finish_orphan_scan(&scan, &valid), 0);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let replay = orphan_chain::read_snapshots(saved.as_bytes()).unwrap();
+        assert_eq!(replay, valid);
+
+        for rejected in [
+            [snapshot(1, false), snapshot(2, true)],
+            [snapshot(1, true), snapshot(2, false)],
+            [snapshot(2, true), snapshot(1, true)],
+        ] {
+            assert_eq!(finish_orphan_scan(&scan, &rejected), 1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        let partial = [snapshot(1, true), snapshot(2, false)];
+        assert_eq!(finish_orphan_scan(&scan, &partial), 1);
+        assert!(!path.exists());
+        scan.history.push(dir.join("missing.jsonl"));
+        assert_eq!(finish_orphan_scan(&scan, &valid), 1);
+        assert!(!path.exists());
+
+        scan.history.clear();
+        scan.record = Some(dir.clone());
+        assert_eq!(finish_orphan_scan(&scan, &valid), 1);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
