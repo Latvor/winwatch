@@ -9,12 +9,31 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_STATE_TMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_REPAIR_TMP: AtomicU64 = AtomicU64::new(0);
 
 fn create_state_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     loop {
         let seq = NEXT_STATE_TMP.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!("state.json.{pid}.{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn create_repair_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("log");
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_REPAIR_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{stem}.{pid}.{seq}.repair.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -61,7 +80,7 @@ impl Log {
         ] {
             let path = self.dir.join(name);
             let result = match OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(mut file) => self.repair_tail(&path, &mut file).map(|_| ()),
+                Ok(file) => self.repair_tail(&path, file).map(|_| ()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => Err(error),
             };
@@ -71,19 +90,50 @@ impl Log {
         }
     }
 
-    fn repair_tail(&mut self, path: &Path, file: &mut File) -> std::io::Result<u64> {
+    /// Ensures `path` ends on a newline-terminated record boundary.
+    /// When a torn trailing append must be discarded, writes only the completed prefix into a fresh
+    /// temporary file and atomically replaces `path` so the replacement receives a distinct file
+    /// identity. Unlocked readers holding the previous handle continue reading the unmutated old
+    /// file and fail closed instead of splicing torn bytes with subsequent appends.
+    fn repair_tail(&mut self, path: &Path, mut file: File) -> std::io::Result<(Option<File>, u64)> {
         let length = file.metadata()?.len();
         if length == 0 {
-            return Ok(0);
+            return Ok((Some(file), 0));
         }
         file.seek(SeekFrom::End(-1))?;
         let mut tail = [0];
         file.read_exact(&mut tail)?;
         if tail[0] == b'\n' {
-            return Ok(length);
+            return Ok((Some(file), length));
         }
-        let complete = completed_prefix(file, length)?;
-        file.set_len(complete)?;
+        let complete = completed_prefix(&mut file, length)?;
+        let (tmp, mut replacement) = create_repair_temp(path)?;
+        let staged = (|| -> std::io::Result<()> {
+            if complete > 0 {
+                file.seek(SeekFrom::Start(0))?;
+                let copied = std::io::copy(&mut (&mut file).take(complete), &mut replacement)?;
+                if copied != complete {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "short copy while repairing incomplete record append ({copied}/{complete} bytes)"
+                        ),
+                    ));
+                }
+            }
+            replacement.sync_all()
+        })();
+        drop(replacement);
+        drop(file);
+        let replaced = staged.and_then(|()| fs::rename(&tmp, path));
+        if let Err(error) = replaced {
+            if let Err(cleanup) = fs::remove_file(&tmp)
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                self.error(&tmp, &cleanup);
+            }
+            return Err(error);
+        }
         self.error(
             path,
             &std::io::Error::new(
@@ -94,8 +144,7 @@ impl Log {
                 ),
             ),
         );
-        file.seek(SeekFrom::Start(complete))?;
-        Ok(complete)
+        Ok((None, complete))
     }
 
     /// Appends a line to `name` (.jsonl), first rolling it when it is over `roll` bytes: `name.<keep-1>` moves to
@@ -112,13 +161,19 @@ impl Log {
                     .write(true)
                     .open(&path)
             };
-            let mut file = open()?;
-            let length = self.repair_tail(&path, &mut file)?;
-            if length > roll {
+            let file = open()?;
+            let (file, length) = self.repair_tail(&path, file)?;
+            let mut file = if length > roll {
                 drop(file);
                 roll_files(&self.dir, name, keep)?;
-                file = open()?;
-            }
+                open()?
+            } else if let Some(file) = file {
+                file
+            } else {
+                let mut reopened = open()?;
+                reopened.seek(SeekFrom::End(0))?;
+                reopened
+            };
             file.write_all(format!("{line}\n").as_bytes())
         })();
         if let Err(e) = res {
@@ -275,12 +330,42 @@ fn recent_with_budget(
     Ok((n, since))
 }
 
+struct ReadHook<'a, F> {
+    file: &'a mut File,
+    path: &'a Path,
+    bytes_read: u64,
+    on_read: &'a mut F,
+}
+
+impl<F: FnMut(&Path, u64)> Read for ReadHook<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.bytes_read += n as u64;
+            (self.on_read)(self.path, self.bytes_read);
+        }
+        Ok(n)
+    }
+}
+
 pub(crate) fn collect_recent(
     dir: &Path,
     at: u64,
     minutes: u64,
     consoles: bool,
+    byte_budget: Option<u64>,
+    stage: impl FnMut(&str),
+) -> std::io::Result<String> {
+    collect_recent_with(dir, at, minutes, consoles, byte_budget, |_, _| {}, stage)
+}
+
+fn collect_recent_with(
+    dir: &Path,
+    at: u64,
+    minutes: u64,
+    consoles: bool,
     mut byte_budget: Option<u64>,
+    mut on_read: impl FnMut(&Path, u64),
     mut stage: impl FnMut(&str),
 ) -> std::io::Result<String> {
     let span = minutes.saturating_mul(60).saturating_mul(TICKS_PER_SEC);
@@ -313,15 +398,23 @@ pub(crate) fn collect_recent(
     for (path, entry) in &mut retained {
         let Some((file, _)) = entry else { continue };
         let mut body = String::new();
+        let mut reader = ReadHook {
+            file,
+            path,
+            bytes_read: 0,
+            on_read: &mut on_read,
+        };
         if let Some(remaining) = &mut byte_budget {
-            file.take(remaining.saturating_add(1))
+            reader
+                .take(remaining.saturating_add(1))
                 .read_to_string(&mut body)
                 .map_err(|error| record_read_error(path, error))?;
             *remaining = remaining
                 .checked_sub(body.len() as u64)
                 .ok_or_else(|| std::io::Error::other("retained read exceeds its byte budget"))?;
         } else {
-            file.read_to_string(&mut body)
+            reader
+                .read_to_string(&mut body)
                 .map_err(|error| record_read_error(path, error))?;
         }
         // The append writer terminates each record with a newline. A reader can catch an unfinished write.
@@ -1009,5 +1102,227 @@ mod tests {
             .filter(|name| name.starts_with("state.json.") && name != "state.json.tmp")
             .collect();
         assert!(staged_leftovers.is_empty(), "{staged_leftovers:?}");
+    }
+
+    #[test]
+    fn repair_tail_replaces_file_identity_so_mid_read_collect_recent_never_splices_or_drops_record() {
+        let at = record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC;
+        for (name, kind, roll, keep) in [
+            ("windows.jsonl", "window", ROLL_BYTES, WINDOW_GENERATIONS),
+            ("consoles.jsonl", "console-host", CONSOLE_ROLL_BYTES, 1),
+        ] {
+            let fixture = Fixture::new(&format!("mid-read-tail-repair-{name}"));
+            let path = fixture.0.join(name);
+            let first = format!(
+                "{{\"kind\":\"{kind}\",\"at\":\"1970-01-01T00:30:00.000Z\",\"id\":1}}"
+            );
+            let committed_prefix = format!("{first}\n");
+            let complete = committed_prefix.len() as u64;
+            let torn = format!(
+                "{{\"kind\":\"{kind}\",\"at\":\"1970-01-01T00:30:01.000Z\",\"title\":\"{}",
+                "x".repeat(32_768)
+            );
+            let initial = format!("{committed_prefix}{torn}");
+            let initial_len = initial.len() as u64;
+            fs::write(&path, &initial).unwrap();
+            let before_id = record_file_identity(&File::open(&path).unwrap()).unwrap();
+
+            // Longer than the torn prefix already read so an in-place set_len + append would
+            // extend past the reader's file offset and terminate with '\n'.
+            let fresh = format!(
+                "{{\"kind\":\"{kind}\",\"at\":\"1970-01-01T00:30:02.000Z\",\"id\":3,\"pad\":\"{}\"}}",
+                "y".repeat(40_000)
+            );
+            let mut log = fixture.log();
+            let mut repaired = false;
+            let mut staged = Vec::new();
+            let result = collect_recent_with(
+                &fixture.0,
+                at,
+                60,
+                true,
+                Some(RECENT_MAX_BYTES),
+                |read_path, bytes_read| {
+                    if !repaired && read_path == path && bytes_read > complete {
+                        assert!(
+                            bytes_read < initial_len,
+                            "{name}: expected mid-tail chunk read (bytes_read={bytes_read}, initial_len={initial_len})"
+                        );
+                        assert!(
+                            complete + fresh.len() as u64 + 1 > bytes_read,
+                            "{name}: fresh record must extend past reader offset"
+                        );
+                        assert!(log.write(name, roll, keep, &fresh));
+                        repaired = true;
+                    }
+                },
+                |line| staged.push(line.to_owned()),
+            );
+
+            assert!(repaired, "{name}: mid-read repair hook must trigger");
+            assert!(
+                result.is_err(),
+                "{name}: concurrent tail repair during collect_recent must fail closed instead of splicing"
+            );
+            assert!(
+                staged.is_empty(),
+                "{name}: failed read must not stage spliced rows"
+            );
+            let after_id = record_file_identity(&File::open(&path).unwrap()).unwrap();
+            assert_ne!(
+                after_id, before_id,
+                "{name}: tail repair must replace the file with a distinct file identity"
+            );
+            let leftovers: Vec<_> = fs::read_dir(&fixture.0)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|fname| fname.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{name}: leftover temps {leftovers:?}");
+
+            let mut after = Vec::new();
+            let (count, _) =
+                recent_from(&fixture.0, at, 60, true, |line| after.push(line.to_owned())).unwrap();
+            assert_eq!(count, 2, "{name}: follow-up read must see both committed records");
+            assert_eq!(after, vec![first, fresh]);
+        }
+    }
+
+    #[test]
+    fn repair_streams_during_collect_recent_replaces_file_identity_and_fails_closed() {
+        let fixture = Fixture::new("mid-read-repair-streams");
+        let at = record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC;
+        let path = fixture.0.join("windows.jsonl");
+        let first = "{\"kind\":\"window\",\"at\":\"1970-01-01T00:30:00.000Z\",\"id\":1}";
+        let committed_prefix = format!("{first}\n");
+        let complete = committed_prefix.len() as u64;
+        fs::write(
+            &path,
+            format!("{committed_prefix}{{\"torn\":\"{}", "x".repeat(16_384)),
+        )
+        .unwrap();
+        let before_id = record_file_identity(&File::open(&path).unwrap()).unwrap();
+
+        let mut log = fixture.log();
+        let mut repaired = false;
+        let mut staged = Vec::new();
+        let result = collect_recent_with(
+            &fixture.0,
+            at,
+            60,
+            false,
+            Some(RECENT_MAX_BYTES),
+            |read_path, bytes_read| {
+                if !repaired && read_path == path && bytes_read > complete {
+                    log.repair_streams();
+                    repaired = true;
+                }
+            },
+            |line| staged.push(line.to_owned()),
+        );
+        assert!(repaired);
+        assert!(result.is_err());
+        assert!(staged.is_empty());
+        assert_eq!(log.errors, 1);
+        let after_id = record_file_identity(&File::open(&path).unwrap()).unwrap();
+        assert_ne!(after_id, before_id);
+
+        let mut after = Vec::new();
+        let (count, _) =
+            recent_from(&fixture.0, at, 60, false, |line| after.push(line.to_owned())).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(after, vec![first]);
+    }
+
+    #[test]
+    fn repair_tail_failure_preserves_original_file_and_cleans_temp_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = Fixture::new("repair-tail-rename-error");
+        let path = fixture.0.join("windows.jsonl");
+        let original = "{\"kind\":\"window\",\"id\":1}\n{\"partial\":";
+        fs::write(&path, original).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let mut log = fixture.log();
+        assert!(!log.write("windows.jsonl", ROLL_BYTES, WINDOW_GENERATIONS, "{\"id\":2}"));
+        assert!(log.errors > 0, "failed repair replacement must record an error");
+        drop(held);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let leftovers: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|fname| fname.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover repair temps: {leftovers:?}");
+    }
+
+    #[test]
+    fn concurrent_tail_repair_and_collect_recent_never_drops_committed_record() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fixture = Fixture::new("concurrent-repair-and-recent");
+        let at = record::UNIX_EPOCH_TICKS + 3_600 * TICKS_PER_SEC;
+        let path = fixture.0.join("windows.jsonl");
+        let torn_tail = format!("{{\"torn\":\"{}", "x".repeat(24_576));
+
+        for round in 0..20u32 {
+            let first = format!(
+                "{{\"kind\":\"window\",\"at\":\"1970-01-01T00:30:00.000Z\",\"round\":{round},\"id\":1}}"
+            );
+            let fresh = format!(
+                "{{\"kind\":\"window\",\"at\":\"1970-01-01T00:30:02.000Z\",\"round\":{round},\"id\":2,\"pad\":\"{}\"}}",
+                "y".repeat(32_768)
+            );
+            fs::write(&path, format!("{first}\n{torn_tail}")).unwrap();
+
+            let dir = fixture.0.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_reader = Arc::clone(&done);
+            let expected_first = first.clone();
+            let expected_fresh = fresh.clone();
+
+            let reader = std::thread::spawn(move || {
+                loop {
+                    let was_done = done_reader.load(Ordering::Acquire);
+                    let mut rows = Vec::new();
+                    if let Ok((count, _)) =
+                        recent_from(&dir, at, 60, false, |line| rows.push(line.to_owned()))
+                    {
+                        assert_eq!(count, rows.len());
+                        let valid_snapshot = rows == vec![expected_first.clone()]
+                            || rows == vec![expected_first.clone(), expected_fresh.clone()];
+                        assert!(
+                            valid_snapshot,
+                            "round {round}: observed spliced or partial snapshot: len={} first_matches={}",
+                            rows.len(),
+                            rows.first() == Some(&expected_first)
+                        );
+                        if was_done {
+                            assert_eq!(
+                                rows,
+                                vec![expected_first.clone(), expected_fresh.clone()],
+                                "round {round}: committed record missing after writer finished"
+                            );
+                            break;
+                        }
+                    } else if was_done {
+                        // Retry once more after the writer finished to observe the settled state.
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            let mut log = fixture.log();
+            assert!(log.write_window(&fresh));
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        }
     }
 }
